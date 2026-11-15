@@ -1,6 +1,6 @@
 const express = require("express");
 const {
-  kickPlayer, getLineup, saveLineup, updateTeamColors,
+  kickPlayer, getLineup, saveLineup, getScouting, updateTeamColors,
   listFreeAgents, sendTransferOffer, listSentTransferOffers, cancelTransferOffer,
   listTransferListings, createTransferListing, withdrawTransferListing, buyTransferListing,
 } = require("../controllers/manager.controller");
@@ -12,6 +12,7 @@ const router = express.Router();
 router.post("/kick/:userId", authenticate, requireRole("MANAGER", "ADMIN"), kickPlayer);
 router.get("/lineup", authenticate, requireRole("MANAGER"), getLineup);
 router.put("/lineup", authenticate, requireRole("MANAGER"), saveLineup);
+router.get("/scouting", authenticate, requireRole("MANAGER"), getScouting);
 router.patch("/team", authenticate, requireRole("MANAGER"), updateTeamColors);
 
 // Transfers

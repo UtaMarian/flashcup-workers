@@ -1,6 +1,6 @@
 const express = require("express");
 const {
-  getMe, updateProfile, changePassword, train, resign, joinTeam, getPlayerProfile,
+  getMe, updateProfile, changePassword, train, chooseTrait, resign, joinTeam, getPlayerProfile,
   listMyTransferOffers, acceptTransferOffer, declineTransferOffer,
   getShop, createShopCheckout, getShopOrderStatus, buyTokenEnergy, claimDailyGift,
   markTutorialSeen, dismissManagerNotice, markPageTipSeen,
@@ -18,6 +18,7 @@ router.get("/me", getMe);
 router.patch("/me", updateProfile);
 router.patch("/me/password", changePassword);
 router.post("/me/train", train);
+router.post("/me/trait", chooseTrait);
 router.post("/me/resign", resign);
 router.post("/me/join", joinTeam);
 router.post("/me/tutorial-seen", markTutorialSeen);

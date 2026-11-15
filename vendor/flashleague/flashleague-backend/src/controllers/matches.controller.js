@@ -2,6 +2,10 @@ const prisma = require("../config/db");
 const { simulateAndPersistMatch } = require("../services/matchService");
 const { multiplierFor } = require("../services/eventsService");
 const { totalLevel } = require("../utils/matchSim");
+const { traitList } = require("../utils/traits");
+const { bumpMissions } = require("../services/missionsService");
+
+const ICON_INFLUENCE_MULT = 1.2; // the ICON trait: the crowd answers this player's choreographies louder
 
 // Sticker keys accepted for choreography cells — kept in sync with the
 // sprite map in frontend/src/ui.jsx (STICKERS).
@@ -44,11 +48,40 @@ async function resolveLineup(teamId) {
     style: lineup.style,
     marking: lineup.marking,
     pressing: lineup.pressing,
+    captainId: lineup.captainId,
+    penaltyTakerId: lineup.penaltyTakerId,
+    cornerTakerId: lineup.cornerTakerId,
     slots: slots.map(s => ({
       position: s.position,
       player: s.playerId ? byId.get(s.playerId) || null : null,
     })),
   };
+}
+
+const SQUAD_SELECT = { id: true, level: true, status: true, firstName: true, lastName: true, position: true };
+const EVENT_PLAYER_SELECT = { id: true, firstName: true, lastName: true, position: true };
+
+/**
+ * Parses a match's stored shootout (see matchSim.simulateShootout) and
+ * attaches each taker's name. Returns null when there was no shootout, or
+ * for one played before the kick order was stored.
+ */
+async function resolvePenaltyKicks(json) {
+  if (!json) return null;
+  let kicks;
+  try { kicks = JSON.parse(json); } catch { return null; }
+  if (!Array.isArray(kicks) || !kicks.length) return null;
+
+  const ids = [...new Set(kicks.map(k => k.playerId).filter(Boolean))];
+  const players = ids.length
+    ? await prisma.user.findMany({ where: { id: { in: ids } }, select: EVENT_PLAYER_SELECT })
+    : [];
+  const byId = new Map(players.map(p => [p.id, p]));
+  return kicks.map(k => ({
+    side: k.side === "AWAY" ? "AWAY" : "HOME",
+    scored: !!k.scored,
+    player: k.playerId ? byId.get(k.playerId) || null : null,
+  }));
 }
 
 // GET /api/matches/:id
@@ -57,10 +90,12 @@ async function getMatch(req, res, next) {
     const match = await prisma.match.findUnique({
       where: { id: req.params.id },
       include: {
-        homeTeam: { include: { players: { select: { id: true, level: true, status: true } } } },
-        awayTeam: { include: { players: { select: { id: true, level: true, status: true } } } },
+        homeTeam: { include: { players: { select: SQUAD_SELECT } } },
+        awayTeam: { include: { players: { select: SQUAD_SELECT } } },
         league: true,
-        events: { include: { scorer: true, assistBy: true }, orderBy: { minute: "asc" } },
+        // Explicit select — this endpoint is public, so the involved players
+        // must never come back as full User rows (email, password hash, …).
+        events: { include: { scorer: { select: EVENT_PLAYER_SELECT }, assistBy: { select: EVENT_PLAYER_SELECT } }, orderBy: { minute: "asc" } },
         choreographies: {
           include: { author: { select: { id: true, firstName: true, lastName: true, level: true, nationality: true } } },
           orderBy: { createdAt: "desc" },
@@ -74,14 +109,26 @@ async function getMatch(req, res, next) {
     const liveHomeTotal = match.homeTeam ? totalLevel(match.homeTeam.players.filter(p => p.status === "ACTIVE")) : 0;
     const liveAwayTotal = match.awayTeam ? totalLevel(match.awayTeam.players.filter(p => p.status === "ACTIVE")) : 0;
 
-    const [homeLineup, awayLineup] = await Promise.all([
+    const [homeLineup, awayLineup, penaltyKicks] = await Promise.all([
       resolveLineup(match.homeTeamId),
       resolveLineup(match.awayTeamId),
+      resolvePenaltyKicks(match.penaltyKicksJson),
     ]);
+
+    const { penaltyKicksJson, ...matchRest } = match;
+    const squadOf = (team) => (team ? team.players.filter(p => p.status === "ACTIVE").map(({ status, ...p }) => p) : []);
 
     res.json({
       match: {
-        ...match,
+        ...matchRest,
+        penaltyKicks,
+        isDerby: !!match.homeTeam && !!match.awayTeam
+          && (match.homeTeam.rivalTeamId === match.awayTeamId || match.awayTeam.rivalTeamId === match.homeTeamId),
+        // Active rosters — what the simulation fields when a team has no
+        // complete Prim 11 (see matchService.buildMatchSquad); the Match Day
+        // replay uses them for the pitch and the player ratings.
+        homeSquad: squadOf(match.homeTeam),
+        awaySquad: squadOf(match.awayTeam),
         homeTeam: stripPlayers(match.homeTeam),
         awayTeam: stripPlayers(match.awayTeam),
         homeTotalLevel: match.status === "PLAYED" ? match.homeTotalLevel : liveHomeTotal,
@@ -174,7 +221,8 @@ async function addChoreography(req, res, next) {
 
     // A live DOUBLE_CHOREO_INFLUENCE event doubles the influence for the same cost.
     const influenceMult = await multiplierFor("DOUBLE_CHOREO_INFLUENCE");
-    const influence = cost * (user.level * 0.3) * starterBonus * influenceMult;
+    const traitMult = traitList(user.traitsJson).includes("ICON") ? ICON_INFLUENCE_MULT : 1;
+    const influence = cost * (user.level * 0.3) * starterBonus * influenceMult * traitMult;
     const isHome = match.homeTeamId === user.teamId;
 
     const [, , choreography] = await prisma.$transaction([
@@ -197,6 +245,8 @@ async function addChoreography(req, res, next) {
         include: { author: { select: { id: true, firstName: true, lastName: true, level: true, nationality: true } } },
       }),
     ]);
+
+    await bumpMissions(user.id, "CHOREO");
 
     res.status(201).json({ choreography, cashRemaining: user.cash - cost, tokensRemaining: user.tokens - CHOREOGRAPHY_TOKEN_COST });
   } catch (err) {

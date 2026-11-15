@@ -1,5 +1,6 @@
 const prisma = require("../config/db");
 const { truncateToDay, payoutForStake } = require("../utils/predictions");
+const { bumpMissions } = require("./missionsService");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MILESTONE_STEP = 5; // +1 token per 5 WON picks in a LIGA (campionat) group
@@ -76,7 +77,7 @@ async function settlePredictionsForMatch({ id: matchId, leagueId, leagueType, sc
 
   const predictions = await prisma.prediction.findMany({
     where: { matchId, outcome: "PENDING" },
-    select: { id: true, userId: true, choice: true, stake: true, superMultiplier: true },
+    select: { id: true, userId: true, choice: true, stake: true, odds: true, superMultiplier: true },
   });
   if (!predictions.length) return;
 
@@ -84,13 +85,17 @@ async function settlePredictionsForMatch({ id: matchId, leagueId, leagueType, sc
     predictions.map(p => {
       const won = p.choice === actual;
       // A SUPERBET grant applied to this prediction multiplies the WON payout.
-      const payout = won ? payoutForStake(p.stake) * (p.superMultiplier || 1) : null;
+      const payout = won ? payoutForStake(p.stake, p.odds) * (p.superMultiplier || 1) : null;
       return prisma.prediction.update({
         where: { id: p.id },
         data: { outcome: won ? "WON" : "LOST", payout, settledAt: new Date() },
       });
     })
   );
+
+  for (const p of predictions) {
+    if (p.choice === actual) await bumpMissions(p.userId, "PRED_WIN");
+  }
 
   const day = truncateToDay(scheduledAt);
   const userIds = [...new Set(predictions.map(p => p.userId))];

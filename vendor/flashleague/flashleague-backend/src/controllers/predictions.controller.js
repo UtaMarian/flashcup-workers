@@ -1,5 +1,7 @@
 const prisma = require("../config/db");
 const { betAmountForLevel, truncateToDay } = require("../utils/predictions");
+const { oddsForMatches } = require("../services/squadService");
+const { bumpMissions } = require("../services/missionsService");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DAY_OFFSET = { yesterday: -1, today: 0, tomorrow: 1 };
@@ -116,6 +118,10 @@ async function getBoardGroup(req, res, next) {
     };
 
     const now = new Date();
+    const isLocked = (m) => m.status !== "SCHEDULED" || !m.homeTeamId || !m.awayTeamId || new Date(m.scheduledAt) <= now;
+    // Live prices only for matches still open for betting.
+    const odds = await oddsForMatches(matches.filter(m => !isLocked(m)));
+
     const rows = matches.map(m => {
       const mine = predictionByMatch[m.id];
       const played = m.status === "PLAYED";
@@ -135,9 +141,11 @@ async function getBoardGroup(req, res, next) {
         myPrediction: mine ? {
           id: mine.id, choice: mine.choice, stake: mine.stake, outcome: mine.outcome,
           payout: mine.payout, collected: !!mine.collectedAt,
+          odds: mine.odds ?? null,
           superMultiplier: mine.superMultiplier || null,
         } : null,
-        locked: m.status !== "SCHEDULED" || !m.homeTeamId || !m.awayTeamId || new Date(m.scheduledAt) <= now,
+        odds: odds[m.id] || null,
+        locked: isLocked(m),
       };
     });
 
@@ -174,8 +182,12 @@ async function placePrediction(req, res, next) {
       where: { userId_matchId: { userId: user.id, matchId } },
     });
 
+    // The price is whatever the model quotes right now — locked onto the
+    // prediction, and re-locked if the pick is changed later.
+    const odds = (await oddsForMatches([match]))[match.id]?.[choice] ?? null;
+
     if (existing) {
-      const prediction = await prisma.prediction.update({ where: { id: existing.id }, data: { choice } });
+      const prediction = await prisma.prediction.update({ where: { id: existing.id }, data: { choice, odds } });
       return res.json({ prediction, cashRemaining: user.cash });
     }
 
@@ -186,8 +198,10 @@ async function placePrediction(req, res, next) {
 
     const [, prediction] = await prisma.$transaction([
       prisma.user.update({ where: { id: user.id }, data: { cash: { decrement: stake } } }),
-      prisma.prediction.create({ data: { userId: user.id, matchId, choice, stake } }),
+      prisma.prediction.create({ data: { userId: user.id, matchId, choice, stake, odds } }),
     ]);
+
+    await bumpMissions(user.id, "PREDICT");
 
     res.status(201).json({ prediction, cashRemaining: user.cash - stake });
   } catch (err) {

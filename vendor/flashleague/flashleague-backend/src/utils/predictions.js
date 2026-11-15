@@ -3,9 +3,14 @@ function betAmountForLevel(level) {
   return Math.max(1, level) * 10;
 }
 
-/** Cash payout for a correctly guessed prediction — collected via POST /:id/collect. */
-function payoutForStake(stake) {
-  return stake * 2;
+const LEGACY_ODDS = 2; // predictions placed before per-outcome odds existed
+
+/**
+ * Cash payout for a correctly guessed prediction — collected via
+ * POST /:id/collect. `odds` is the decimal price locked in on the prediction.
+ */
+function payoutForStake(stake, odds) {
+  return Math.round(stake * (odds || LEGACY_ODDS));
 }
 
 /** Truncates a date to local midnight — the boundary used to group matches into a "day". */

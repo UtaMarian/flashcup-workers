@@ -123,7 +123,7 @@ async function assignLeague(req, res, next) {
 // PATCH /api/teams/:id   { name?, city?, colorHex?, colorHex2?, logoUrl? }   (admin only)
 async function updateTeam(req, res, next) {
   try {
-    const { name, city, colorHex, colorHex2, logoUrl } = req.body;
+    const { name, city, colorHex, colorHex2, logoUrl, rivalTeamId } = req.body;
     if (name !== undefined && !name.trim()) {
       return res.status(400).json({ error: "Numele echipei este obligatoriu." });
     }
@@ -144,6 +144,10 @@ async function updateTeam(req, res, next) {
           ? undefined
           : (HEX_COLOR.test(colorHex2 || "") ? colorHex2 : null),
         logoUrl: logo.skip ? undefined : logo.value,
+        // "" / null clears the derby; a team can't be its own rival.
+        rivalTeamId: rivalTeamId === undefined
+          ? undefined
+          : (rivalTeamId && rivalTeamId !== req.params.id ? rivalTeamId : null),
       },
     });
     res.json({ team: updated });

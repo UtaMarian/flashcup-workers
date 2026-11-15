@@ -5,6 +5,9 @@ const { enqueueLevelUps } = require("../services/rewardService");
 const { multiplierFor } = require("../services/eventsService");
 const transferService = require("../services/transferService");
 const { getStripeClient } = require("../config/stripe");
+const { bumpMissions } = require("../services/missionsService");
+const { syncAchievements } = require("../services/achievementsService");
+const { TRAIT_TIERS, TRAIT_RESPEC_TOKENS, parseTraits } = require("../utils/traits");
 
 // Absolute origin the player's browser is served from — used to build the
 // Stripe Checkout success/cancel redirect targets. No trailing slash.
@@ -21,6 +24,10 @@ const ATTRIBUTE_FIELDS = {
 
 const ENERGY_COST_PER_SESSION = 10;
 const XP_PER_SESSION = 80;
+// Training mini-game: how well the player timed the drill. The client reports
+// it, so the bonus is deliberately small — the most a forged request can gain
+// is the same +25% an honest perfect hit earns.
+const TRAIN_QUALITY_XP = { perfect: 1.25, good: 1.1 };
 const ATTRIBUTE_CAP = 1000;
 
 const ENERGY_MAX = 100;
@@ -70,15 +77,34 @@ function withBonus(amount, bonus) {
   return amount + Math.round((amount * (bonus || 0)) / 100);
 }
 
+// Login streak: claiming within 48h of the previous claim keeps it alive.
+// Each day adds +15% cash up to day 7, and every 7th day adds bonus tokens.
+const STREAK_WINDOW_MS = 2 * DAY_MS;
+const STREAK_STEP_PCT = 15;
+const STREAK_CAP_DAYS = 7;
+const STREAK_WEEK_TOKENS = 2;
+
 function dailyGiftState(user) {
   const last = user.lastDailyGiftAt ? new Date(user.lastDailyGiftAt).getTime() : 0;
   const availableAtMs = last ? last + DAY_MS : 0;
   const ready = Date.now() >= availableAtMs;
+
+  const alive = !!last && Date.now() - last < STREAK_WINDOW_MS;
+  const streak = alive ? user.giftStreak || 0 : 0; // what the player holds right now
+  const nextStreak = streak + 1;                   // what the next claim makes it
+  const bonusPct = (Math.min(nextStreak, STREAK_CAP_DAYS) - 1) * STREAK_STEP_PCT;
+
   return {
     ready,
     availableAt: availableAtMs ? new Date(availableAtMs).toISOString() : null,
-    cash: dailyCashForLevel(user.level),
-    tokens: 1,
+    cash: Math.round(dailyCashForLevel(user.level) * (1 + bonusPct / 100)),
+    tokens: 1 + (nextStreak % STREAK_CAP_DAYS === 0 ? STREAK_WEEK_TOKENS : 0),
+    streak,
+    nextStreak,
+    bonusPct,
+    streakCap: STREAK_CAP_DAYS,
+    // The streak is lost if the gift isn't claimed by this moment.
+    streakExpiresAt: alive ? new Date(last + STREAK_WINDOW_MS).toISOString() : null,
   };
 }
 
@@ -193,10 +219,10 @@ async function changePassword(req, res, next) {
   }
 }
 
-// POST /api/players/me/train   { attribute: "viteza"|"tehnica"|"fizic"|"aparare"|"atac" }
+// POST /api/players/me/train   { attribute: "viteza"|"tehnica"|"pase"|"fizic"|"aparare"|"atac", quality?: "perfect"|"good" }
 async function train(req, res, next) {
   try {
-    const { attribute } = req.body;
+    const { attribute, quality } = req.body;
     const field = ATTRIBUTE_FIELDS[attribute];
     if (!field) {
       return res.status(400).json({ error: `Atribut invalid. Valori acceptate: ${Object.keys(ATTRIBUTE_FIELDS).join(", ")}.` });
@@ -211,7 +237,8 @@ async function train(req, res, next) {
     }
 
     // A live DOUBLE_TRAINING_XP event multiplies the XP from this session.
-    const xpGain = XP_PER_SESSION * (await multiplierFor("DOUBLE_TRAINING_XP"));
+    const qualityMult = TRAIN_QUALITY_XP[quality] || 1;
+    const xpGain = Math.round(XP_PER_SESSION * qualityMult * (await multiplierFor("DOUBLE_TRAINING_XP")));
     const derived = levelFromTotalXp(user.xp + xpGain);
 
     const updated = await prisma.$transaction(async (tx) => {
@@ -228,7 +255,43 @@ async function train(req, res, next) {
       return u;
     });
 
-    res.json({ user: publicUser(updated), progression: derived });
+    await bumpMissions(user.id, "TRAIN");
+    if (quality === "perfect") await bumpMissions(user.id, "PERFECT");
+
+    res.json({ user: publicUser(updated), progression: derived, xpGain });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// POST /api/players/me/trait   { tier: 10|25|50, trait }
+// Picks the specialisation for one level milestone (utils/traits.js). The
+// first pick in a tier is free; replacing it costs TRAIT_RESPEC_TOKENS.
+async function chooseTrait(req, res, next) {
+  try {
+    const user = req.user;
+    const tier = String(req.body.tier);
+    const { trait } = req.body;
+    const options = TRAIT_TIERS[tier];
+    if (!options || !options.includes(trait)) return res.status(400).json({ error: "Specializare invalidă." });
+    if (user.level < Number(tier)) {
+      return res.status(409).json({ error: `Această specializare se deblochează la nivelul ${tier}.` });
+    }
+
+    const traits = parseTraits(user.traitsJson);
+    if (traits[tier] === trait) return res.json({ user: publicUser(user), cost: 0 });
+
+    const cost = traits[tier] ? TRAIT_RESPEC_TOKENS : 0;
+    if (user.tokens < cost) {
+      return res.status(409).json({ error: `Schimbarea specializării costă ${cost} tokeni. Disponibil: ${user.tokens}.` });
+    }
+
+    traits[tier] = trait;
+    const updated = await prisma.user.update({
+      where: { id: user.id },
+      data: { traitsJson: JSON.stringify(traits), tokens: { decrement: cost } },
+    });
+    res.json({ user: publicUser(updated), cost });
   } catch (err) {
     next(err);
   }
@@ -335,7 +398,9 @@ async function getPlayerProfile(req, res, next) {
     }
 
     const { passwordHash, ...publicFields } = user;
-    res.json({ user: publicFields, trophies, teamHistory, transfers, seasonStats });
+    const achievements = await syncAchievements(user);
+
+    res.json({ user: publicFields, trophies, teamHistory, transfers, seasonStats, achievements });
   } catch (err) {
     next(err);
   }
@@ -440,6 +505,11 @@ function randomSuffix(len = 8) {
 // only in the Stripe webhook handler once payment is confirmed. Returns the
 // hosted Checkout URL for the client to redirect the browser to.
 async function createShopCheckout(req, res, next) {
+  // Real-money purchases are switched off until payments are ready for
+  // production. Set REAL_MONEY_SHOP_ENABLED=true to turn them back on.
+  if (process.env.REAL_MONEY_SHOP_ENABLED !== "true") {
+    return res.status(403).json({ error: "Plățile cu bani reali nu sunt disponibile momentan." });
+  }
   try {
     const { kind, packId } = req.body;
     const user = req.user;
@@ -559,13 +629,15 @@ async function claimDailyGift(req, res, next) {
         cash: user.cash + state.cash,
         tokens: user.tokens + state.tokens,
         lastDailyGiftAt: new Date(),
+        giftStreak: state.nextStreak,
       },
     });
+    await bumpMissions(user.id, "GIFT");
 
     res.json({
       user: publicUser(updated),
       progression: levelFromTotalXp(updated.xp),
-      claim: { cash: state.cash, tokens: state.tokens },
+      claim: { cash: state.cash, tokens: state.tokens, streak: state.nextStreak, bonusPct: state.bonusPct },
     });
   } catch (err) {
     next(err);
@@ -573,7 +645,7 @@ async function claimDailyGift(req, res, next) {
 }
 
 module.exports = {
-  getMe, updateProfile, changePassword, train, resign, joinTeam, getPlayerProfile,
+  getMe, updateProfile, changePassword, train, chooseTrait, resign, joinTeam, getPlayerProfile,
   listMyTransferOffers, acceptTransferOffer, declineTransferOffer,
   getShop, createShopCheckout, getShopOrderStatus, buyTokenEnergy, claimDailyGift,
   markTutorialSeen, dismissManagerNotice, markPageTipSeen,

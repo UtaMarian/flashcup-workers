@@ -116,6 +116,14 @@ model User {
   lastDailyBonusAt  DateTime @default(now())
   // Manual daily-gift claim (cash by level + 1 token, 24h cooldown). Null = never claimed yet.
   lastDailyGiftAt      DateTime?
+  // Consecutive daily-gift claims (each within 48h of the previous one).
+  // Grows the gift: +15% cash per day, capped at day 7 — see players.controller.
+  giftStreak           Int       @default(0)
+  // Specialisations picked at level milestones — JSON { "10": "POACHER", ... }
+  // (utils/traits.js). Null until the first pick.
+  traitsJson           String?
+  missionProgress      MissionProgress[]
+  achievements         Achievement[]
   // One-time discounted Starter Pack purchase. Null = still available.
   starterPackClaimedAt DateTime?
   // One-time onboarding tutorial. Null until the player dismisses it.
@@ -236,6 +244,9 @@ model Team {
   // sensible default (white) for the striped jersey.
   colorHex2 String?
   logoUrl  String?
+  // Derby partner — a match between a team and its rival pays boosted XP and
+  // rewards (matchService). One side pointing at the other is enough.
+  rivalTeamId String?
 
   leagueId String?
   league   League? @relation(fields: [leagueId], references: [id])
@@ -286,6 +297,12 @@ model Lineup {
   style    String @default("ECHILIBRAT") // ECHILIBRAT | OFENSIV | DEFENSIV | POSESIE | CONTRAATAC
   marking  String @default("ZONAL") // ZONAL | OM_LA_OM
   pressing String @default("MEDIU") // SCAZUT | MEDIU | RIDICAT
+
+  // Team roles — user ids, each one of the 11 starters (or null = unassigned).
+  // Captain lifts the whole side; the other two take the set pieces (matchSim.js).
+  captainId       String?
+  penaltyTakerId  String?
+  cornerTakerId   String?
 
   updatedAt DateTime @updatedAt
   createdAt DateTime @default(now())
@@ -406,6 +423,14 @@ model Match {
   nextMatch     Match?  @relation("BracketAdvance", fields: [nextMatchId], references: [id])
   feederMatches Match[] @relation("BracketAdvance")
   penaltyScore  String? // e.g. "5-4" — set when a knockout tie is resolved on penalties
+  // Kick-by-kick order of that shootout, for the Match Day replay:
+  // JSON array of { side: "HOME"|"AWAY", playerId, scored }. Null for matches
+  // not decided on penalties (and for shootouts played before this column existed).
+  penaltyKicksJson String?
+  // Snapshot of the tactics each side fielded — JSON { formation, style,
+  // marking, pressing }, null when the side had no complete Prim 11.
+  homeTacticsJson String?
+  awayTacticsJson String?
   // The winning team for a knockout match — stored explicitly because a
   // penalty-shootout result can't be re-derived from homeGoals/awayGoals
   // alone (they can be tied). Null for round-robin (LIGA) matches.
@@ -436,6 +461,10 @@ model Prediction {
 
   choice      String // "1" | "X" | "2"
   stake       Int
+  // Decimal odds locked in when the pick was placed (or last changed) —
+  // payout = stake x odds. Null on predictions from before odds existed,
+  // which pay the old flat x2.
+  odds        Float?
   outcome     String    @default("PENDING")
   payout      Int? // cash amount collectible once outcome = WON
   // Set when a SUPERBET event grant is applied to this prediction — the
@@ -484,6 +513,8 @@ model MatchEvent {
 
   minute Int
   type   String @default("GOAL")
+  // Qualifier for the type: GOAL -> "PENALTY"; RED_CARD -> "SECOND_YELLOW" | "STRAIGHT".
+  detail String?
   teamId String
 
   scorerId String?
@@ -1189,4 +1220,33 @@ model Referral {
   completedAt  DateTime?
 
   @@index([referrerId, status])
+}
+
+// One row per (player, mission, period) — see services/missionsService.js.
+// `period` is "D:<yyyy-mm-dd>" for a daily mission or "W:<monday yyyy-mm-dd>"
+// for a weekly one, so a new day/week simply starts a fresh row.
+model MissionProgress {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  key      String
+  period   String
+  progress Int       @default(0)
+  claimedAt DateTime?
+
+  @@unique([userId, key, period])
+  @@index([userId, period])
+}
+
+// A permanent profile badge — see services/achievementsService.js.
+model Achievement {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  key        String
+  unlockedAt DateTime @default(now())
+
+  @@unique([userId, key])
 }

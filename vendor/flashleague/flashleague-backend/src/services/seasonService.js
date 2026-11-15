@@ -721,7 +721,10 @@ async function closeGlobalSeason() {
     }
 
     await tx.season.update({ where: { id: season.id }, data: { status: "FINISHED", closedAt: new Date() } });
-  }, { timeout: 30000 });
+  // One long interactive transaction doing hundreds of sequential round-trips;
+  // against a remote DB (Render -> Neon) 30s was not enough and Prisma then
+  // reports "Transaction not found" on the next query. Give it real headroom.
+  }, { maxWait: 15000, timeout: 180000 });
 
   return {
     closedSeason: season.number,

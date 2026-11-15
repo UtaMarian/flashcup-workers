@@ -1,7 +1,8 @@
 const prisma = require("../config/db");
-const { simulateMatch } = require("../utils/matchSim");
+const { simulateMatch, simulateShootout } = require("../utils/matchSim");
 const { levelFromTotalXp } = require("../utils/xp");
-const { tacticModifiers } = require("../utils/tactics");
+const { resolveMatchSquad } = require("./squadService");
+const { bumpMissions } = require("./missionsService");
 const { settlePredictionsForMatch } = require("./predictionService");
 const { awardCupTrophyAtFinal, CUP_TYPES } = require("./seasonService");
 const { createMatchRewards, enqueueLevelUps } = require("./rewardService");
@@ -10,35 +11,12 @@ const { multiplierFor, getActiveEvent } = require("./eventsService");
 const GOAL_XP = 120;
 const ASSIST_XP = 70;
 const APPEARANCE_XP = 25;
-const OUT_OF_POSITION_PENALTY = 0.9; // 10% level penalty for a starter fielded outside their slot's position
+const DERBY_MULT = 1.5; // a match against the club's rival pays this much more XP and rewards
 
-/**
- * Resolves the squad simulateMatch() should actually use for one team: the
- * 11 starters from its saved Lineup (if it has one, and every slot still
- * resolves to a player who's on the team and ACTIVE), with tactic
- * modifiers and a small out-of-position level penalty applied. Falls back
- * to the full active roster with neutral (1x) modifiers otherwise — the
- * safety net that keeps teams without a complete lineup playing exactly as
- * before.
- */
+/** One team's fielded side for a match — see squadService.resolveMatchSquad. */
 async function buildMatchSquad(teamId, activePlayers) {
   const lineup = await prisma.lineup.findUnique({ where: { teamId } });
-  if (!lineup) return { squad: activePlayers, attackMod: 1, defenseMod: 1 };
-
-  const slots = JSON.parse(lineup.slotsJson);
-  const byId = new Map(activePlayers.map(p => [p.id, p]));
-  const starters = slots.map(s => (s.playerId ? byId.get(s.playerId) : null));
-
-  if (starters.some(p => !p)) return { squad: activePlayers, attackMod: 1, defenseMod: 1 };
-
-  const squad = starters.map((player, i) => ({
-    id: player.id,
-    level: Math.round(player.level * (slots[i].position === player.position ? 1 : OUT_OF_POSITION_PENALTY)),
-    position: slots[i].position,
-  }));
-
-  const { attackMod, defenseMod } = tacticModifiers(lineup);
-  return { squad, attackMod, defenseMod };
+  return resolveMatchSquad(lineup, activePlayers);
 }
 
 /**
@@ -72,10 +50,10 @@ async function simulateAndPersistMatch(matchId) {
   const result = simulateMatch(homeMatchSquad.squad, awayMatchSquad.squad, match.homeTeamId, match.awayTeamId, {
     homeInfluence: match.homeInfluence,
     awayInfluence: match.awayInfluence,
-    homeAttackMod: homeMatchSquad.attackMod,
-    homeDefenseMod: homeMatchSquad.defenseMod,
-    awayAttackMod: awayMatchSquad.attackMod,
-    awayDefenseMod: awayMatchSquad.defenseMod,
+    homeTactics: homeMatchSquad.tactics,
+    awayTactics: awayMatchSquad.tactics,
+    homeRoles: homeMatchSquad.roles,
+    awayRoles: awayMatchSquad.roles,
   });
 
   // Knockout matches can't end in a draw — resolve ties on penalties,
@@ -84,23 +62,28 @@ async function simulateAndPersistMatch(matchId) {
   // stays null there.)
   let winnerTeamId = null;
   let penaltyScore = null;
+  let penaltyKicksJson = null;
   if (result.homeGoals > result.awayGoals) winnerTeamId = match.homeTeamId;
   else if (result.awayGoals > result.homeGoals) winnerTeamId = match.awayTeamId;
   else if (match.bracketRound) {
     const totalAvg = (result.homeAvg + result.awayAvg) || 1;
-    const homeWins = Math.random() < result.homeAvg / totalAvg;
-    winnerTeamId = homeWins ? match.homeTeamId : match.awayTeamId;
-    const winnerPens = 3 + Math.floor(Math.random() * 3);
-    const loserPens = Math.max(0, winnerPens - 1 - Math.floor(Math.random() * 2));
-    penaltyScore = homeWins ? `${winnerPens}-${loserPens}` : `${loserPens}-${winnerPens}`;
+    const shootout = simulateShootout(homeMatchSquad.squad, awayMatchSquad.squad, result.homeAvg / totalAvg, {
+      HOME: homeMatchSquad.roles?.penaltyTakerId, AWAY: awayMatchSquad.roles?.penaltyTakerId,
+    });
+    winnerTeamId = shootout.homeWins ? match.homeTeamId : match.awayTeamId;
+    penaltyScore = `${shootout.homeScore}-${shootout.awayScore}`;
+    penaltyKicksJson = JSON.stringify(shootout.kicks);
   }
 
   // Live events that affect this match's payouts / XP (resolved once).
-  const [matchXpMult, rewardMult, goalAssistEvent] = await Promise.all([
+  const [eventXpMult, eventRewardMult, goalAssistEvent] = await Promise.all([
     multiplierFor("DOUBLE_MATCH_XP"),
     multiplierFor("DOUBLE_MATCH_REWARDS"),
     getActiveEvent("DOUBLE_GOAL_ASSIST_REWARDS"),
   ]);
+  const isDerby = match.homeTeam.rivalTeamId === match.awayTeamId || match.awayTeam.rivalTeamId === match.homeTeamId;
+  const matchXpMult = eventXpMult * (isDerby ? DERBY_MULT : 1);
+  const rewardMult = eventRewardMult * (isDerby ? DERBY_MULT : 1);
   // Only GOAL events carry a scoring/assisting player — SHOT/CHANCE/CORNER/CARD
   // events also stamp `scorerId` (whoever's "involved"), so this must stay
   // scoped to goals or every shot-taker would wrongly count as a scorer.
@@ -121,9 +104,14 @@ async function simulateAndPersistMatch(matchId) {
         awayTotalLevel: result.awayTotal,
         simulatedAt: new Date(),
         penaltyScore,
+        penaltyKicksJson,
+        // What each side actually lined up with — the scouting report a
+        // future opponent's manager gets (manager.controller getScouting).
+        homeTacticsJson: homeMatchSquad.tactics ? JSON.stringify(homeMatchSquad.tactics) : null,
+        awayTacticsJson: awayMatchSquad.tactics ? JSON.stringify(awayMatchSquad.tactics) : null,
         winnerTeamId,
         events: { create: result.events.map(e => ({
-          minute: e.minute, type: e.type, teamId: e.teamId,
+          minute: e.minute, type: e.type, detail: e.detail || null, teamId: e.teamId,
           scorerId: e.scorerId, assistId: e.assistId,
         })) },
       },
@@ -167,6 +155,11 @@ async function simulateAndPersistMatch(matchId) {
       assistIds,
     });
   });
+
+  // Weekly "play matches" mission — real players only.
+  for (const p of [...activeHome, ...activeAway]) {
+    if (!p.isBot) await bumpMissions(p.id, "MATCH");
+  }
 
   await settlePredictionsForMatch({
     id: match.id,

@@ -67,6 +67,7 @@ async function getLineup(req, res, next) {
           style: "ECHILIBRAT",
           marking: "ZONAL",
           pressing: "MEDIU",
+          captainId: null, penaltyTakerId: null, cornerTakerId: null,
         },
       });
     }
@@ -88,6 +89,7 @@ async function getLineup(req, res, next) {
         style: lineup.style,
         marking: lineup.marking,
         pressing: lineup.pressing,
+        captainId: lineup.captainId, penaltyTakerId: lineup.penaltyTakerId, cornerTakerId: lineup.cornerTakerId,
       },
     });
   } catch (err) {
@@ -95,13 +97,84 @@ async function getLineup(req, res, next) {
   }
 }
 
-// PUT /api/manager/lineup   { formation, playerIds: [11 x string|null], style, marking, pressing }   (manager only)
+// GET /api/manager/scouting   (manager only)
+// What a manager needs before setting up for the next match:
+//   - `next`: the team's next scheduled fixture and who it's against
+//   - `recent`: the tactics that opponent actually fielded in its last three
+//     played matches (snapshots taken at simulation time, see matchService)
+//   - `fitness`: the manager's own squad energy — a player under 60 energy
+//     at kickoff plays below his level (utils/matchSim.js fitness)
+async function getScouting(req, res, next) {
+  try {
+    const manager = req.user;
+    if (!manager.teamId) return res.status(409).json({ error: "Nu ești asociat niciunei echipe." });
+    const teamId = manager.teamId;
+
+    const [nextMatch, squad] = await Promise.all([
+      prisma.match.findFirst({
+        where: {
+          status: "SCHEDULED", scheduledAt: { gt: new Date() },
+          OR: [{ homeTeamId: teamId }, { awayTeamId: teamId }],
+          homeTeamId: { not: null }, awayTeamId: { not: null },
+        },
+        orderBy: { scheduledAt: "asc" },
+        include: { homeTeam: true, awayTeam: true, league: { select: { id: true, name: true, type: true } } },
+      }),
+      prisma.user.findMany({ where: { teamId, status: "ACTIVE" }, select: { id: true, energy: true } }),
+    ]);
+
+    const fitness = squad.map(p => ({ id: p.id, energy: p.energy }));
+    if (!nextMatch) return res.json({ next: null, recent: [], fitness });
+
+    const isHome = nextMatch.homeTeamId === teamId;
+    const opponent = isHome ? nextMatch.awayTeam : nextMatch.homeTeam;
+
+    const played = await prisma.match.findMany({
+      where: { status: "PLAYED", OR: [{ homeTeamId: opponent.id }, { awayTeamId: opponent.id }] },
+      // Most recently *played* first — an admin can force a fixture early,
+      // so kickoff order isn't always the order they were played in.
+      orderBy: [{ simulatedAt: { sort: "desc", nulls: "last" } }, { scheduledAt: "desc" }],
+      take: 3,
+      include: { homeTeam: { select: { id: true, name: true } }, awayTeam: { select: { id: true, name: true } } },
+    });
+
+    const parse = (json) => { try { return json ? JSON.parse(json) : null; } catch { return null; } };
+    const recent = played.map(m => {
+      const oppHome = m.homeTeamId === opponent.id;
+      return {
+        matchId: m.id,
+        scheduledAt: m.scheduledAt,
+        home: oppHome,
+        against: oppHome ? m.awayTeam : m.homeTeam,
+        goalsFor: oppHome ? m.homeGoals : m.awayGoals,
+        goalsAgainst: oppHome ? m.awayGoals : m.homeGoals,
+        tactics: parse(oppHome ? m.homeTacticsJson : m.awayTacticsJson),
+      };
+    });
+
+    res.json({
+      next: {
+        matchId: nextMatch.id,
+        scheduledAt: nextMatch.scheduledAt,
+        home: isHome,
+        league: nextMatch.league,
+        opponent: { id: opponent.id, name: opponent.name, colorHex: opponent.colorHex, colorHex2: opponent.colorHex2, logoUrl: opponent.logoUrl },
+      },
+      recent,
+      fitness,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// PUT /api/manager/lineup   { formation, playerIds: [11 x string|null], style, marking, pressing, captainId?, penaltyTakerId?, cornerTakerId? }   (manager only)
 async function saveLineup(req, res, next) {
   try {
     const manager = req.user;
     if (!manager.teamId) return res.status(409).json({ error: "Nu ești asociat niciunei echipe." });
 
-    const { formation, playerIds, style, marking, pressing } = req.body;
+    const { formation, playerIds, style, marking, pressing, captainId, penaltyTakerId, cornerTakerId } = req.body;
 
     const template = FORMATIONS[formation];
     if (!template) return res.status(400).json({ error: "Formație invalidă." });
@@ -129,6 +202,14 @@ async function saveLineup(req, res, next) {
       }
     }
 
+    // A role only counts while its holder is one of the eleven starters.
+    const starter = (id) => (id && nonNullIds.includes(id) ? id : null);
+    const roles = {
+      captainId: starter(captainId),
+      penaltyTakerId: starter(penaltyTakerId),
+      cornerTakerId: starter(cornerTakerId),
+    };
+
     const slotsJson = JSON.stringify(template.map((position, i) => ({ position, playerId: playerIds[i] || null })));
 
     const lineup = await prisma.lineup.upsert({
@@ -139,6 +220,7 @@ async function saveLineup(req, res, next) {
         style: style || "ECHILIBRAT",
         marking: marking || "ZONAL",
         pressing: pressing || "MEDIU",
+        ...roles,
       },
       create: {
         teamId: manager.teamId,
@@ -147,6 +229,7 @@ async function saveLineup(req, res, next) {
         style: style || "ECHILIBRAT",
         marking: marking || "ZONAL",
         pressing: pressing || "MEDIU",
+        ...roles,
       },
     });
 
@@ -394,7 +477,7 @@ async function updateTeamColors(req, res, next) {
 }
 
 module.exports = {
-  kickPlayer, getLineup, saveLineup, updateTeamColors,
+  kickPlayer, getLineup, saveLineup, getScouting, updateTeamColors,
   listFreeAgents, sendTransferOffer, listSentTransferOffers, cancelTransferOffer,
   listTransferListings, createTransferListing, withdrawTransferListing, buyTransferListing,
 };
