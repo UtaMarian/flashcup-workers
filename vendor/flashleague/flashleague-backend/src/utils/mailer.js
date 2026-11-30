@@ -9,6 +9,11 @@
 //   SMTP_USER=apikey-or-login  # optional — omit for an auth-less relay (e.g. Mailpit in local Docker)
 //   SMTP_PASS=secret
 //   MAIL_FROM="Flash Cup <no-reply@yourdomain.com>"
+//   MAIL_REPLY_TO=support@yourdomain.com   # optional — where user replies land
+//   SMTP_RATE_LIMIT=2          # optional — max emails/second (Resend default limit is 2/s)
+//
+// Resend over SMTP: SMTP_HOST=smtp.resend.com, SMTP_PORT=465, SMTP_SECURE=true,
+// SMTP_USER=resend, SMTP_PASS=<Resend API key>, MAIL_FROM on a verified domain.
 //
 // When SMTP is NOT configured, emails are printed to the server console instead
 // (handy for local development) and `sendMail` still resolves.
@@ -22,7 +27,11 @@ const {
   SMTP_USER,
   SMTP_PASS,
   MAIL_FROM,
+  MAIL_REPLY_TO,
+  SMTP_RATE_LIMIT,
 } = process.env;
+
+const rateLimit = Math.trunc(Number(SMTP_RATE_LIMIT)) || 0;
 
 const smtpConfigured = !!(SMTP_HOST && SMTP_PORT);
 
@@ -36,7 +45,10 @@ if (smtpConfigured) {
     // Reuse a few SMTP connections instead of a handshake per message —
     // matters for bulk sends (season announcements).
     pool: true,
-    maxConnections: 3,
+    maxConnections: rateLimit ? Math.min(3, rateLimit) : 3,
+    // Throttle bulk sends to the provider limit (e.g. Resend 2/s) instead of
+    // getting 429s mid-batch.
+    ...(rateLimit ? { rateDelta: 1000, rateLimit } : {}),
   });
 }
 
@@ -60,7 +72,7 @@ async function sendMail({ to, subject, text, html, replyTo }) {
     );
     return { delivered: false };
   }
-  await transporter.sendMail({ from: FROM, to, subject, text, html, replyTo });
+  await transporter.sendMail({ from: FROM, to, subject, text, html, replyTo: replyTo || MAIL_REPLY_TO || undefined });
   return { delivered: true };
 }
 

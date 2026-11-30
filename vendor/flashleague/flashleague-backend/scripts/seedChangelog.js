@@ -10,6 +10,142 @@ const prisma = new PrismaClient();
 // Each translation is { title, intro?, items: [{ type, text }] }.
 const SEED = [
   {
+    version: "3.0.0",
+    releaseDate: "30 nov. 2026",
+    ro: {
+      "title": "Meciuri live, cardul de jucător și transferuri noi",
+      "intro": "Cea mai mare actualizare de până acum: meciurile se joacă live, fiecare jucător are propriul card, iar managerii au mai multă putere, dar și mai multă responsabilitate.",
+      "items": [
+        {
+          "type": "new",
+          "text": "Meciuri live: fiecare meci se joacă în 15 minute, iar scorul și fazele apar pe parcurs, în timp real."
+        },
+        {
+          "type": "new",
+          "text": "Scandări din peluză: în timpul meciului live poți scanda de 3 ori. O peluză gălăgioasă poate aduce chiar un gol."
+        },
+        {
+          "type": "new",
+          "text": "Chat live în timpul meciului, între fanii celor două echipe."
+        },
+        {
+          "type": "new",
+          "text": "Cardul de jucător: alege-ți numărul și numele de pe tricou. Cardul arată nivelul general (OVR), o ramă după nivel (Bronz, Argint, Aur, Legendă) și forma ta din ultimele meciuri."
+        },
+        {
+          "type": "new",
+          "text": "Note pe meci, de la 6.0 la 10.0, pentru fiecare jucător de pe teren. Media sezonului apare pe card."
+        },
+        {
+          "type": "new",
+          "text": "Autoritatea managerului: un scor de la 0 la 100 care crește cu victoriile și scade cu înfrângerile. Peste 70 aduce buget în plus la final de sezon, sub 40 managerul nu mai poate exclude jucători, iar sub 20 lotul votează dacă îl păstrează."
+        },
+        {
+          "type": "improved",
+          "text": "Transferuri reproiectate: carduri de jucător, valoare estimată și etichete Chilipir / Preț corect / Scump, plus filtre și sortare."
+        },
+        {
+          "type": "new",
+          "text": "Shortlist: urmărește jucătorii care te interesează și vezi imediat când devin disponibili."
+        },
+        {
+          "type": "improved",
+          "text": "Ofertele de transfer fără răspuns expiră automat după 72 de ore."
+        },
+        {
+          "type": "improved",
+          "text": "Realizările au devenit stickere, cu recompense de colectat și descriere la hover pe profil. În plus, primești insigne de prestigiu la nivelurile 10, 25, 50, 100 și 150."
+        },
+        {
+          "type": "new",
+          "text": "Săptămâni de derby: în perioadele anunțate, derby-urile aduc XP și recompense duble."
+        },
+        {
+          "type": "new",
+          "text": "Primești un email când începe un sezon nou, iar echipa îți poate răspunde pe email la mesajele trimise din formularul de contact."
+        },
+        {
+          "type": "improved",
+          "text": "Coregrafiile apar imediat ce le adaugi, chiar și pe internet lent. Dacă ceva nu merge, vezi eroarea imediat după."
+        },
+        {
+          "type": "improved",
+          "text": "Aplicația se încarcă mai repede: imagini optimizate și pagini încărcate doar când ai nevoie de ele."
+        },
+        {
+          "type": "fixed",
+          "text": "Am reparat situații rare în care o recompensă, un pariu sau un transfer putea fi procesat de două ori la apăsări repetate."
+        }
+      ]
+    },
+    en: {
+      "title": "Live matches, player cards and a new transfer market",
+      "intro": "Our biggest update yet: matches are played live, every player gets their own card, and managers get more power along with more responsibility.",
+      "items": [
+        {
+          "type": "new",
+          "text": "Live matches: every match is played over 15 minutes, with the score and highlights revealed in real time."
+        },
+        {
+          "type": "new",
+          "text": "Crowd chants: during a live match you can chant up to 3 times. A loud crowd can even score a goal."
+        },
+        {
+          "type": "new",
+          "text": "Live match chat between the fans of both teams."
+        },
+        {
+          "type": "new",
+          "text": "Player card: pick your shirt number and name. The card shows your overall rating (OVR), a frame based on your level (Bronze, Silver, Gold, Legend) and your recent form."
+        },
+        {
+          "type": "new",
+          "text": "Match ratings from 6.0 to 10.0 for every player on the pitch. Your season average appears on your card."
+        },
+        {
+          "type": "new",
+          "text": "Manager authority: a score from 0 to 100 that rises with wins and falls with defeats. Above 70 it brings extra budget at the end of the season, below 40 the manager can no longer kick players, and below 20 the squad votes on whether to keep them."
+        },
+        {
+          "type": "improved",
+          "text": "Redesigned transfers: player cards, an estimated value and Bargain / Fair price / Pricey tags, plus filters and sorting."
+        },
+        {
+          "type": "new",
+          "text": "Shortlist: watch the players you like and see right away when they become available."
+        },
+        {
+          "type": "improved",
+          "text": "Unanswered transfer offers now expire automatically after 72 hours."
+        },
+        {
+          "type": "improved",
+          "text": "Achievements are now stickers with rewards to collect and a description on hover on your profile. You also earn prestige badges at levels 10, 25, 50, 100 and 150."
+        },
+        {
+          "type": "new",
+          "text": "Derby weeks: during announced periods, derbies give double XP and rewards."
+        },
+        {
+          "type": "new",
+          "text": "You get an email when a new season starts, and our team can reply by email to messages sent through the contact form."
+        },
+        {
+          "type": "improved",
+          "text": "Choreographies show up as soon as you add them, even on a slow connection. If something goes wrong, you see the error right after."
+        },
+        {
+          "type": "improved",
+          "text": "The app loads faster: optimized images and pages that load only when you need them."
+        },
+        {
+          "type": "fixed",
+          "text": "Fixed rare cases where a reward, a bet or a transfer could be processed twice after repeated taps."
+        }
+      ]
+    },
+  },
+  {
     version: "2.1.0",
     releaseDate: "31 aug. 2026",
     ro: {
