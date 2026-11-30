@@ -4,7 +4,7 @@ const { prisma, logger, eventsService } = require("../shared");
 const { getActiveEvent } = eventsService;
 
 const REGEN_INTERVAL_MS = 5 * 60 * 1000; // +1 energy every 5 minutes (default)
-const CONCURRENCY = 25; // cap parallel DB writes per tick
+const ENERGY_CAP = 100;
 
 /**
  * Regenerates energy for every user, +1 per 5-minute tick elapsed since
@@ -19,38 +19,32 @@ async function regenerateEnergy() {
   const fastRegen = await getActiveEvent("FAST_ENERGY_REGEN");
   const interval = Math.max(10000, fastRegen?.config?.intervalMs || REGEN_INTERVAL_MS);
 
-  const users = await prisma.user.findMany({ select: { id: true, energy: true, lastEnergyRegenAt: true } });
+  // Two set-based statements instead of loading every user and issuing one
+  // UPDATE each. Energy is computed from the row's *current* value inside the
+  // UPDATE, so a concurrent training session / match / purchase is never
+  // overwritten by a stale read (the old per-user absolute write could undo it).
+  const regenerated = await prisma.$executeRaw`
+    WITH t AS (
+      SELECT "id",
+             FLOOR(EXTRACT(EPOCH FROM (${now}::timestamp - "lastEnergyRegenAt")) * 1000 / ${interval})::int AS ticks
+      FROM "User"
+      WHERE "energy" < ${ENERGY_CAP}
+        AND "lastEnergyRegenAt" <= ${now}::timestamp - (${interval} * INTERVAL '1 millisecond')
+    )
+    UPDATE "User" u SET
+      "energy" = LEAST(${ENERGY_CAP}, u."energy" + t.ticks),
+      "lastEnergyRegenAt" = u."lastEnergyRegenAt" + (t.ticks * ${interval} * INTERVAL '1 millisecond')
+    FROM t
+    WHERE u."id" = t."id" AND t.ticks >= 1 AND u."energy" < ${ENERGY_CAP}`;
 
-  // Same per-user logic as before; the writes just run concurrently (in
-  // capped batches) instead of one-at-a-time, so this job keeps up with a
-  // growing user base within its one-minute cron window.
-  const updates = [];
-  for (const u of users) {
-    if (u.energy >= 100) {
-      if (now - new Date(u.lastEnergyRegenAt) > interval) {
-        updates.push(() => prisma.user.update({ where: { id: u.id }, data: { lastEnergyRegenAt: now } }));
-      }
-      continue;
-    }
+  // Users already at/above the cap just have their timer reset, so idle time
+  // at the cap isn't "banked" for an instant refill later.
+  const reset = await prisma.$executeRaw`
+    UPDATE "User" SET "lastEnergyRegenAt" = ${now}::timestamp
+    WHERE "energy" >= ${ENERGY_CAP}
+      AND "lastEnergyRegenAt" < ${now}::timestamp - (${interval} * INTERVAL '1 millisecond')`;
 
-    const elapsed = now - new Date(u.lastEnergyRegenAt);
-    const ticks = Math.floor(elapsed / interval);
-    if (ticks < 1) continue;
-
-    updates.push(() =>
-      prisma.user.update({
-        where: { id: u.id },
-        data: {
-          energy: Math.min(100, u.energy + ticks),
-          lastEnergyRegenAt: new Date(new Date(u.lastEnergyRegenAt).getTime() + ticks * interval),
-        },
-      })
-    );
-  }
-
-  for (let i = 0; i < updates.length; i += CONCURRENCY) {
-    await Promise.all(updates.slice(i, i + CONCURRENCY).map((run) => run()));
-  }
+  if (regenerated || reset) logger.debug?.({ regenerated, reset }, "[energy-regen] tick");
 }
 
 function startEnergyRegenJob() {

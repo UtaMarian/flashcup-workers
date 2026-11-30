@@ -1,5 +1,6 @@
 const { verifyToken } = require("../utils/jwt");
 const prisma = require("../config/db");
+const { markActive } = require("../services/analyticsService");
 
 // Endpoints that must stay reachable for a signed-in but not-yet-verified
 // account (the bootstrap call + the verification/onboarding flow itself).
@@ -36,6 +37,7 @@ async function authenticate(req, res, next) {
     }
 
     req.user = user;
+    markActive(user); // daily-active analytics (one write per user per day)
     next();
   } catch (err) {
     return res.status(401).json({ error: "Token invalid sau expirat." });

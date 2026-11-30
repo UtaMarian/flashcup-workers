@@ -36,6 +36,11 @@ const app = express();
 // comes from the same address.
 app.set("trust proxy", 1);
 
+// A LIVE match keeps its full, not-yet-revealed result server-side in
+// Match.liveStateJson. Many endpoints return raw Match rows, so it's stripped
+// globally here — no response can ever leak a live result ahead of time.
+app.set("json replacer", (key, value) => (key === "liveStateJson" ? undefined : value));
+
 app.use(helmet());
 app.use(compression());
 

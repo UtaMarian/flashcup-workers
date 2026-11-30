@@ -1,4 +1,5 @@
 const seasonService = require("../services/seasonService");
+const seasonEmail = require("../utils/seasonEmail");
 
 // GET /api/seasons   (public) — every season, most recent first.
 async function listSeasons(req, res, next) {
@@ -47,7 +48,11 @@ async function getReadiness(req, res, next) {
 async function closeCurrentSeason(req, res, next) {
   try {
     const result = await seasonService.closeGlobalSeason();
-    res.json(result);
+    // The new season is committed — announce it by email in the background so
+    // the admin's request doesn't wait on hundreds of SMTP sends.
+    const emailsQueued = await seasonEmail.countRecipients();
+    seasonEmail.notifyNewSeason(result);
+    res.json({ ...result, emailsQueued });
   } catch (err) {
     next(err);
   }

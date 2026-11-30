@@ -7,11 +7,20 @@ const { settlePredictionsForMatch } = require("./predictionService");
 const { awardCupTrophyAtFinal, CUP_TYPES } = require("./seasonService");
 const { createMatchRewards, enqueueLevelUps } = require("./rewardService");
 const { multiplierFor, getActiveEvent } = require("./eventsService");
+const { applyMatchResult: applyAuthorityResult } = require("./authorityService");
+const { computeMatchRatings } = require("./playerCardService");
 
 const GOAL_XP = 120;
 const ASSIST_XP = 70;
 const APPEARANCE_XP = 25;
 const DERBY_MULT = 1.5; // a match against the club's rival pays this much more XP and rewards
+
+const MATCH_INCLUDE = {
+  homeTeam: { include: { players: true } },
+  awayTeam: { include: { players: true } },
+  league: true,
+  choreographies: { select: { authorId: true, influence: true, createdAt: true } },
+};
 
 /** One team's fielded side for a match — see squadService.resolveMatchSquad. */
 async function buildMatchSquad(teamId, activePlayers) {
@@ -19,28 +28,19 @@ async function buildMatchSquad(teamId, activePlayers) {
   return resolveMatchSquad(lineup, activePlayers);
 }
 
-/**
- * Simulates a single scheduled match, persists the result + goal/assist
- * events, updates career stats (goals/assists/matches) for every involved
- * player, and grants XP (recalculating level via the exponential curve).
- */
-async function simulateAndPersistMatch(matchId) {
-  const match = await prisma.match.findUnique({
-    where: { id: matchId },
-    include: {
-      homeTeam: { include: { players: true } },
-      awayTeam: { include: { players: true } },
-      league: true,
-      choreographies: { select: { authorId: true, influence: true, createdAt: true } },
-    },
-  });
+function isDerbyMatch(match) {
+  return match.homeTeam.rivalTeamId === match.awayTeamId || match.awayTeam.rivalTeamId === match.homeTeamId;
+}
 
-  if (!match) throw Object.assign(new Error("Meciul nu există."), { status: 404 });
-  if (match.status === "PLAYED") throw Object.assign(new Error("Meciul a fost deja simulat."), { status: 409 });
+/**
+ * Kickoff: fields both squads and runs the base simulation. Used by the
+ * instant path and by the live broadcast (which keeps this result hidden
+ * and reveals it minute by minute — see liveMatchService).
+ */
+async function runKickoff(match) {
   if (!match.homeTeamId || !match.awayTeamId) {
     throw Object.assign(new Error("Echipele nu sunt încă stabilite — se așteaptă rezultatul rundei anterioare."), { status: 409 });
   }
-
   const activeHome = match.homeTeam.players.filter(p => p.status === "ACTIVE");
   const activeAway = match.awayTeam.players.filter(p => p.status === "ACTIVE");
 
@@ -56,6 +56,29 @@ async function simulateAndPersistMatch(matchId) {
     awayRoles: awayMatchSquad.roles,
   });
 
+  return {
+    result,
+    homeSquad: homeMatchSquad.squad,
+    awaySquad: awayMatchSquad.squad,
+    homeTactics: homeMatchSquad.tactics,
+    awayTactics: awayMatchSquad.tactics,
+    homeRoles: homeMatchSquad.roles,
+    awayRoles: awayMatchSquad.roles,
+    // Only what the payout step needs (ids + bot flag), so a live snapshot stays small.
+    participants: [...activeHome, ...activeAway].map(p => ({ id: p.id, isBot: p.isBot })),
+  };
+}
+
+/**
+ * Final whistle: decides the winner (penalties for a drawn knockout tie),
+ * persists the result + events, and pays out XP, career stats, rewards,
+ * missions, predictions and cup trophies. `fromStatus` is the status the
+ * match must still be in — the flip to PLAYED is conditional on it, so two
+ * concurrent finalizers (worker + admin "simulate now") can't pay out twice.
+ */
+async function persistFinalResult(match, kick, fromStatus) {
+  const { result, homeSquad, awaySquad, homeTactics, awayTactics, homeRoles, awayRoles, participants } = kick;
+
   // Knockout matches can't end in a draw — resolve ties on penalties,
   // biased slightly toward the stronger squad, same as regulation time.
   // (Round-robin LIGA matches can legitimately end in a draw: winnerTeamId
@@ -67,8 +90,8 @@ async function simulateAndPersistMatch(matchId) {
   else if (result.awayGoals > result.homeGoals) winnerTeamId = match.awayTeamId;
   else if (match.bracketRound) {
     const totalAvg = (result.homeAvg + result.awayAvg) || 1;
-    const shootout = simulateShootout(homeMatchSquad.squad, awayMatchSquad.squad, result.homeAvg / totalAvg, {
-      HOME: homeMatchSquad.roles?.penaltyTakerId, AWAY: awayMatchSquad.roles?.penaltyTakerId,
+    const shootout = simulateShootout(homeSquad, awaySquad, result.homeAvg / totalAvg, {
+      HOME: homeRoles?.penaltyTakerId, AWAY: awayRoles?.penaltyTakerId,
     });
     winnerTeamId = shootout.homeWins ? match.homeTeamId : match.awayTeamId;
     penaltyScore = `${shootout.homeScore}-${shootout.awayScore}`;
@@ -76,14 +99,17 @@ async function simulateAndPersistMatch(matchId) {
   }
 
   // Live events that affect this match's payouts / XP (resolved once).
-  const [eventXpMult, eventRewardMult, goalAssistEvent] = await Promise.all([
+  const isDerby = isDerbyMatch(match);
+  const [eventXpMult, eventRewardMult, goalAssistEvent, derbyWeek] = await Promise.all([
     multiplierFor("DOUBLE_MATCH_XP"),
     multiplierFor("DOUBLE_MATCH_REWARDS"),
     getActiveEvent("DOUBLE_GOAL_ASSIST_REWARDS"),
+    isDerby ? getActiveEvent("DERBY_WEEK") : null,
   ]);
-  const isDerby = match.homeTeam.rivalTeamId === match.awayTeamId || match.awayTeam.rivalTeamId === match.homeTeamId;
-  const matchXpMult = eventXpMult * (isDerby ? DERBY_MULT : 1);
-  const rewardMult = eventRewardMult * (isDerby ? DERBY_MULT : 1);
+  // A live DERBY_WEEK event multiplies the derby bonus again (config.multiplier, default 2).
+  const derbyMult = isDerby ? DERBY_MULT * (derbyWeek ? (derbyWeek.config?.multiplier ?? 2) : 1) : 1;
+  const matchXpMult = eventXpMult * derbyMult;
+  const rewardMult = eventRewardMult * derbyMult;
   // Only GOAL events carry a scoring/assisting player — SHOT/CHANCE/CORNER/CARD
   // events also stamp `scorerId` (whoever's "involved"), so this must stay
   // scoped to goals or every shot-taker would wrongly count as a scorer.
@@ -91,9 +117,9 @@ async function simulateAndPersistMatch(matchId) {
   const scorerIds = new Set(goalEvents.map(e => e.scorerId).filter(Boolean));
   const assistIds = new Set(goalEvents.map(e => e.assistId).filter(Boolean));
 
-  await prisma.$transaction(async (tx) => {
-    await tx.match.update({
-      where: { id: match.id },
+  const finalized = await prisma.$transaction(async (tx) => {
+    const flipped = await tx.match.updateMany({
+      where: { id: match.id, status: fromStatus },
       data: {
         status: "PLAYED",
         homeGoals: result.homeGoals,
@@ -107,15 +133,24 @@ async function simulateAndPersistMatch(matchId) {
         penaltyKicksJson,
         // What each side actually lined up with — the scouting report a
         // future opponent's manager gets (manager.controller getScouting).
-        homeTacticsJson: homeMatchSquad.tactics ? JSON.stringify(homeMatchSquad.tactics) : null,
-        awayTacticsJson: awayMatchSquad.tactics ? JSON.stringify(awayMatchSquad.tactics) : null,
+        homeTacticsJson: homeTactics ? JSON.stringify(homeTactics) : null,
+        awayTacticsJson: awayTactics ? JSON.stringify(awayTactics) : null,
         winnerTeamId,
-        events: { create: result.events.map(e => ({
-          minute: e.minute, type: e.type, detail: e.detail || null, teamId: e.teamId,
-          scorerId: e.scorerId, assistId: e.assistId,
-        })) },
+        liveStateJson: null,
       },
     });
+    if (flipped.count === 0) return false; // someone else finalized it first
+
+    await tx.matchEvent.createMany({
+      data: result.events.map(e => ({
+        matchId: match.id, minute: e.minute, type: e.type, detail: e.detail || null, teamId: e.teamId,
+        scorerId: e.scorerId, assistId: e.assistId,
+      })),
+    });
+
+    // Per-player 6.0–10.0 ratings for everyone on the pitch (player card form).
+    const ratings = computeMatchRatings(match, result, homeSquad, awaySquad);
+    if (ratings.length) await tx.matchPlayerRating.createMany({ data: ratings, skipDuplicates: true });
 
     if (match.nextMatchId && winnerTeamId) {
       await tx.match.update({
@@ -125,25 +160,30 @@ async function simulateAndPersistMatch(matchId) {
     }
 
     // Appearance XP + totalMatches for every player who was in the squad.
-    const allPlayers = [...activeHome, ...activeAway];
-    for (const p of allPlayers) {
+    for (const p of participants) {
       const goals = goalEvents.filter(e => e.scorerId === p.id).length;
       const assists = goalEvents.filter(e => e.assistId === p.id).length;
-      const xpGain = (APPEARANCE_XP + goals * GOAL_XP + assists * ASSIST_XP) * matchXpMult;
-      const derived = levelFromTotalXp(p.xp + xpGain);
+      const xpGain = Math.round((APPEARANCE_XP + goals * GOAL_XP + assists * ASSIST_XP) * matchXpMult);
 
-      await tx.user.update({
-        where: { id: p.id },
-        data: {
-          totalMatches: { increment: 1 },
-          totalGoals: { increment: goals },
-          totalAssists: { increment: assists },
-          xp: derived.totalXp,
-          level: derived.level,
-          energy: Math.max(0, p.energy - 15),
-        },
-      });
-      await enqueueLevelUps(tx, p.id, p.level, derived.level);
+      // Relative update against the row's *current* values — the squad was
+      // read at kickoff, and the player may have trained / been regenerated
+      // since; absolute writes would silently undo that.
+      const [row] = await tx.$queryRaw`
+        UPDATE "User" SET
+          "totalMatches" = "totalMatches" + 1,
+          "totalGoals"   = "totalGoals" + ${goals},
+          "totalAssists" = "totalAssists" + ${assists},
+          "xp"           = "xp" + ${xpGain},
+          "energy"       = GREATEST("energy" - 15, 0),
+          "updatedAt"    = NOW()
+        WHERE "id" = ${p.id}
+        RETURNING "xp", "level"`;
+      if (!row) continue;
+      const derived = levelFromTotalXp(row.xp);
+      if (derived.level !== row.level) {
+        await tx.user.update({ where: { id: p.id }, data: { level: derived.level } });
+        await enqueueLevelUps(tx, p.id, row.level, derived.level);
+      }
     }
 
     // Pending post-match payouts for every influence contributor (+ MVP),
@@ -154,10 +194,16 @@ async function simulateAndPersistMatch(matchId) {
       scorerIds,
       assistIds,
     });
-  });
+    return true;
+  }, { maxWait: 10000, timeout: 60000 });
+
+  if (!finalized) return null;
+
+  // Manager authority — runs once, after the PLAYED flip won the race.
+  await applyAuthorityResult(match, winnerTeamId, isDerby);
 
   // Weekly "play matches" mission — real players only.
-  for (const p of [...activeHome, ...activeAway]) {
+  for (const p of participants) {
     if (!p.isBot) await bumpMissions(p.id, "MATCH");
   }
 
@@ -187,7 +233,29 @@ async function simulateAndPersistMatch(matchId) {
   });
 }
 
-/** Simulates every match that is SCHEDULED and whose kickoff time has passed. */
+/**
+ * Instantly simulates and finalizes one match (no live broadcast). Used by
+ * the admin "simulate now" button, catch-up after worker downtime, and when
+ * GameSettings.liveMatchMinutes is 0. A match already LIVE is fast-forwarded
+ * to its final whistle instead.
+ */
+async function simulateAndPersistMatch(matchId) {
+  const match = await prisma.match.findUnique({ where: { id: matchId }, include: MATCH_INCLUDE });
+
+  if (!match) throw Object.assign(new Error("Meciul nu există."), { status: 404 });
+  if (match.status === "PLAYED") throw Object.assign(new Error("Meciul a fost deja simulat."), { status: 409 });
+  if (match.status === "LIVE") {
+    // Lazy require — liveMatchService depends on this module.
+    return require("./liveMatchService").finalizeLiveMatch(match.id, { force: true });
+  }
+
+  const kick = await runKickoff(match);
+  const final = await persistFinalResult(match, kick, "SCHEDULED");
+  if (!final) throw Object.assign(new Error("Meciul a fost deja simulat."), { status: 409 });
+  return final;
+}
+
+/** Instantly simulates every match that is SCHEDULED and whose kickoff time has passed. */
 async function simulateDueMatches() {
   const due = await prisma.match.findMany({
     where: {
@@ -210,4 +278,7 @@ async function simulateDueMatches() {
   return results;
 }
 
-module.exports = { simulateAndPersistMatch, simulateDueMatches };
+module.exports = {
+  simulateAndPersistMatch, simulateDueMatches,
+  runKickoff, persistFinalResult, isDerbyMatch, MATCH_INCLUDE,
+};

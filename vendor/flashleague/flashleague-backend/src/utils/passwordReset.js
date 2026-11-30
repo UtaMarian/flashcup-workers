@@ -3,7 +3,7 @@
 // Reuses generateCode + hashCode from emailVerification so salting/format match.
 
 const { generateCode, hashCode, smtpConfigured } = require("./emailVerification");
-const { sendMail } = require("./mailer");
+const { sendMail, escapeHtml } = require("./mailer");
 
 const RESET_TTL_MIN = Number(process.env.PASSWORD_RESET_TTL_MIN || 15);
 const RESET_COOLDOWN_SEC = Number(process.env.PASSWORD_RESET_COOLDOWN_SEC || 60);
@@ -28,7 +28,7 @@ async function sendPasswordResetEmail(user, code) {
     `Este valabil ${RESET_TTL_MIN} minute.\n\n` +
     `Dacă nu tu ai cerut resetarea, ignoră acest mesaj — parola rămâne neschimbată.`;
   const html =
-    `<p>Salut, <b>${user.firstName}</b>!</p>` +
+    `<p>Salut, <b>${escapeHtml(user.firstName)}</b>!</p>` +
     `<p>Codul pentru resetarea parolei <b>${APP_NAME}</b> este:</p>` +
     `<p style="font-size:28px;font-weight:700;letter-spacing:6px">${code}</p>` +
     `<p>Este valabil ${RESET_TTL_MIN} minute. Dacă nu tu ai cerut resetarea, ignoră acest mesaj — parola rămâne neschimbată.</p>`;

@@ -1,4 +1,5 @@
 const prisma = require("../config/db");
+const { trackFeature, trackEconomy } = require("../services/analyticsService");
 const {
   EVENT_TYPES, EVENT_TYPE_KEYS, config, syncEventStatuses, getActiveEvents,
 } = require("../services/eventsService");
@@ -70,12 +71,15 @@ async function createEvent(req, res, next) {
     if (Number.isNaN(start.getTime())) return res.status(400).json({ error: "Data de start este invalidă." });
     const end = new Date(start.getTime() + minutes * 60 * 1000);
 
-    // Only one non-finished event per type at a time.
+    // Events of the same type may be planned ahead (calendar, recurring
+    // weekends) — they just can't overlap in time.
     const clash = await prisma.gameEvent.findFirst({
-      where: { type, status: { in: ["SCHEDULED", "ACTIVE"] } },
+      where: { type, status: { in: ["SCHEDULED", "ACTIVE"] }, startsAt: { lt: end }, endsAt: { gt: start } },
     });
     if (clash) {
-      return res.status(409).json({ error: "Există deja un eveniment activ sau programat de acest tip. Anulează-l mai întâi." });
+      return res.status(409).json({
+        error: `Se suprapune cu un eveniment de același tip (${clash.startsAt.toISOString().slice(0, 16).replace("T", " ")} → ${clash.endsAt.toISOString().slice(0, 16).replace("T", " ")} UTC).`,
+      });
     }
 
     let configJson = "{}";
@@ -288,6 +292,8 @@ async function spinWheel(req, res, next) {
       });
     });
 
+    trackFeature("WHEEL_SPIN");
+    trackEconomy("WHEEL_PRIZE", { cash: prize.cash || 0, tokens: prize.tokens || 0 });
     res.json({
       prize: { label: prize.label, cash: prize.cash || 0, tokens: prize.tokens || 0, energy: prize.energy || 0, prizeIndex },
       user: publicUser(updated),
@@ -328,12 +334,20 @@ async function changePosition(req, res, next) {
       await tx.gameEventClaim.create({
         data: { eventId: event.id, userId: req.user.id, kind: "POSITION_CHANGE", dataJson: JSON.stringify({ from, to: position, cost }) },
       });
-      return tx.user.update({
-        where: { id: req.user.id },
+      const r = await tx.user.updateMany({
+        where: { id: req.user.id, tokens: { gte: cost } },
         data: { position, tokens: { decrement: cost } },
       });
+      if (r.count === 0) throw Object.assign(new Error(`Ai nevoie de ${cost} tokeni.`), { status: 409 });
+      return tx.user.findUnique({ where: { id: req.user.id } });
+    }).catch((err) => {
+      if (err.status) { res.status(err.status).json({ error: err.message }); return null; }
+      throw err;
     });
+    if (!updated) return;
 
+    trackFeature("POSITION_CHANGE");
+    trackEconomy("POSITION_CHANGE", { tokens: -cost });
     res.json({ user: publicUser(updated), progression: levelFromTotalXp(updated.xp) });
   } catch (err) {
     next(err);
@@ -379,7 +393,8 @@ async function applySuperbet(req, res, next) {
       } else {
         const stake = betAmountForLevel(req.user.level);
         if (req.user.cash < stake) throw Object.assign(new Error(`Nu ai suficienți bani pentru miză. Cost: ${stake}, disponibil: ${req.user.cash}.`), { status: 409 });
-        await tx.user.update({ where: { id: req.user.id }, data: { cash: { decrement: stake } } });
+        const r = await tx.user.updateMany({ where: { id: req.user.id, cash: { gte: stake } }, data: { cash: { decrement: stake } } });
+        if (r.count === 0) throw Object.assign(new Error(`Nu ai suficienți bani pentru miză. Cost: ${stake}.`), { status: 409 });
         cashSpent = stake;
         prediction = await tx.prediction.create({
           data: { userId: req.user.id, matchId: match.id, choice: "1", stake, superMultiplier: multiplier },
@@ -391,6 +406,8 @@ async function applySuperbet(req, res, next) {
       return { prediction, cashSpent };
     });
 
+    trackFeature("SUPERBET");
+    if (result.cashSpent) trackEconomy("SUPERBET_STAKE", { cash: -result.cashSpent });
     res.json({
       prediction: result.prediction,
       cashRemaining: req.user.cash - result.cashSpent,

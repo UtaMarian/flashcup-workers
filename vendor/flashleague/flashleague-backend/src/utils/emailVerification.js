@@ -2,7 +2,7 @@
 // email itself. Only the hash is ever stored (sha256 with a server-side pepper).
 
 const crypto = require("crypto");
-const { sendMail, smtpConfigured } = require("./mailer");
+const { sendMail, escapeHtml, smtpConfigured } = require("./mailer");
 
 const PEPPER = process.env.JWT_SECRET || "dev-secret-change-me";
 
@@ -38,7 +38,7 @@ async function sendVerificationEmail(user, code) {
     `Este valabil ${CODE_TTL_MIN} minute.\n\n` +
     `Dacă nu tu ai creat acest cont, ignoră acest mesaj.`;
   const html =
-    `<p>Salut, <b>${user.firstName}</b>!</p>` +
+    `<p>Salut, <b>${escapeHtml(user.firstName)}</b>!</p>` +
     `<p>Codul tău de verificare pentru <b>${APP_NAME}</b> este:</p>` +
     `<p style="font-size:28px;font-weight:700;letter-spacing:6px">${code}</p>` +
     `<p>Este valabil ${CODE_TTL_MIN} minute. Dacă nu tu ai creat acest cont, ignoră acest mesaj.</p>`;

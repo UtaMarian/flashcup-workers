@@ -1,4 +1,5 @@
 const prisma = require("../config/db");
+const { trackFeature, trackEconomy } = require("./analyticsService");
 
 /* ---------------------------------------------------------
    MISSIONS — small daily and weekly goals with a claimable
@@ -121,6 +122,8 @@ async function claimMission(user, key) {
     });
   });
 
+  trackFeature("MISSION_CLAIM");
+  trackEconomy("MISSION_REWARD", { cash: reward.cash || 0, tokens: reward.tokens || 0 });
   return { reward, user: updated };
 }
 

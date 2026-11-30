@@ -1,4 +1,18 @@
 const prisma = require("../config/db");
+const { trackFeature, trackEconomy } = require("../services/analyticsService");
+
+/**
+ * Marks a reward row collected — only if it still isn't — and pays it out in
+ * the same transaction. Of two simultaneous collects only one can win, so a
+ * double-tap can never pay twice.
+ */
+async function collectOnce(model, id, userId, data) {
+  return prisma.$transaction(async (tx) => {
+    const marked = await tx[model].updateMany({ where: { id, collectedAt: null }, data: { collectedAt: new Date() } });
+    if (marked.count !== 1) throw Object.assign(new Error("Recompensa a fost deja colectată."), { status: 409 });
+    return tx.user.update({ where: { id: userId }, data });
+  });
+}
 const { levelFromTotalXp } = require("../utils/xp");
 
 function publicUser(user) {
@@ -56,17 +70,13 @@ async function collectMatchReward(req, res, next) {
       return res.status(409).json({ error: "Recompensa a fost deja colectată." });
     }
 
-    const [user] = await prisma.$transaction([
-      prisma.user.update({
-        where: { id: req.user.id },
-        data: {
-          cash: { increment: reward.cash },
-          energy: { increment: reward.energy },
-          tokens: { increment: reward.tokens },
-        },
-      }),
-      prisma.matchReward.update({ where: { id: reward.id }, data: { collectedAt: new Date() } }),
-    ]);
+    const user = await collectOnce("matchReward", reward.id, req.user.id, {
+      cash: { increment: reward.cash },
+      energy: { increment: reward.energy },
+      tokens: { increment: reward.tokens },
+    });
+    trackFeature("REWARD_COLLECT");
+    trackEconomy("MATCH_REWARD", { cash: reward.cash, tokens: reward.tokens });
 
     res.json({
       user: publicUser(user),
@@ -89,13 +99,11 @@ async function collectLevelUpReward(req, res, next) {
       return res.status(409).json({ error: "Recompensa a fost deja colectată." });
     }
 
-    const [user] = await prisma.$transaction([
-      prisma.user.update({
-        where: { id: req.user.id },
-        data: { cash: { increment: reward.cash }, tokens: { increment: reward.tokens } },
-      }),
-      prisma.levelUpReward.update({ where: { id: reward.id }, data: { collectedAt: new Date() } }),
-    ]);
+    const user = await collectOnce("levelUpReward", reward.id, req.user.id, {
+      cash: { increment: reward.cash }, tokens: { increment: reward.tokens },
+    });
+    trackFeature("REWARD_COLLECT");
+    trackEconomy("LEVEL_UP_REWARD", { cash: reward.cash, tokens: reward.tokens });
 
     res.json({
       user: publicUser(user),
@@ -118,13 +126,11 @@ async function collectSeasonReward(req, res, next) {
       return res.status(409).json({ error: "Recompensa a fost deja colectată." });
     }
 
-    const [user] = await prisma.$transaction([
-      prisma.user.update({
-        where: { id: req.user.id },
-        data: { cash: { increment: reward.cash }, tokens: { increment: reward.tokens } },
-      }),
-      prisma.seasonInfluenceReward.update({ where: { id: reward.id }, data: { collectedAt: new Date() } }),
-    ]);
+    const user = await collectOnce("seasonInfluenceReward", reward.id, req.user.id, {
+      cash: { increment: reward.cash }, tokens: { increment: reward.tokens },
+    });
+    trackFeature("REWARD_COLLECT");
+    trackEconomy("SEASON_REWARD", { cash: reward.cash, tokens: reward.tokens });
 
     res.json({
       user: publicUser(user),

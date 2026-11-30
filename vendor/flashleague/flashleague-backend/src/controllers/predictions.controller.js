@@ -2,6 +2,7 @@ const prisma = require("../config/db");
 const { betAmountForLevel, truncateToDay } = require("../utils/predictions");
 const { oddsForMatches } = require("../services/squadService");
 const { bumpMissions } = require("../services/missionsService");
+const { trackFeature, trackEconomy } = require("../services/analyticsService");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DAY_OFFSET = { yesterday: -1, today: 0, tomorrow: 1 };
@@ -196,11 +197,22 @@ async function placePrediction(req, res, next) {
       return res.status(409).json({ error: `Nu ai suficienți bani. Cost: ${stake}, disponibil: ${user.cash}.` });
     }
 
-    const [, prediction] = await prisma.$transaction([
-      prisma.user.update({ where: { id: user.id }, data: { cash: { decrement: stake } } }),
-      prisma.prediction.create({ data: { userId: user.id, matchId, choice, stake, odds } }),
-    ]);
+    let prediction;
+    try {
+      prediction = await prisma.$transaction(async (tx) => {
+        const r = await tx.user.updateMany({ where: { id: user.id, cash: { gte: stake } }, data: { cash: { decrement: stake } } });
+        if (r.count === 0) throw Object.assign(new Error(`Nu ai suficienți bani. Cost: ${stake}.`), { status: 409 });
+        return tx.prediction.create({ data: { userId: user.id, matchId, choice, stake, odds } });
+      });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      // Concurrent duplicate bet on the same match — the unique (userId, matchId) wins.
+      if (err.code === "P2002") return res.status(409).json({ error: "Ai pariat deja pe acest meci." });
+      throw err;
+    }
 
+    trackFeature("PREDICT");
+    trackEconomy("PREDICTION_STAKE", { cash: -stake });
     await bumpMissions(user.id, "PREDICT");
 
     res.status(201).json({ prediction, cashRemaining: user.cash - stake });
@@ -219,10 +231,14 @@ async function collectPrediction(req, res, next) {
     if (prediction.outcome !== "WON") return res.status(409).json({ error: "Această predicție nu este câștigătoare." });
     if (prediction.collectedAt) return res.status(409).json({ error: "Câștigul a fost deja colectat." });
 
-    const [, updated] = await prisma.$transaction([
-      prisma.user.update({ where: { id: user.id }, data: { cash: { increment: prediction.payout } } }),
-      prisma.prediction.update({ where: { id: prediction.id }, data: { collectedAt: new Date() } }),
-    ]);
+    // Guarded on collectedAt so a double tap can't collect the payout twice.
+    const updated = await prisma.$transaction(async (tx) => {
+      const marked = await tx.prediction.updateMany({ where: { id: prediction.id, collectedAt: null }, data: { collectedAt: new Date() } });
+      if (marked.count !== 1) throw Object.assign(new Error("Câștigul a fost deja colectat."), { status: 409 });
+      await tx.user.update({ where: { id: user.id }, data: { cash: { increment: prediction.payout } } });
+      return tx.prediction.findUnique({ where: { id: prediction.id } });
+    });
+    trackEconomy("PREDICTION_PAYOUT", { cash: prediction.payout });
 
     res.json({ prediction: updated, cashRemaining: user.cash + prediction.payout });
   } catch (err) {
@@ -253,6 +269,7 @@ async function cancelPrediction(req, res, next) {
       prisma.prediction.delete({ where: { id: prediction.id } }),
     ]);
 
+    trackEconomy("PREDICTION_REFUND", { cash: prediction.stake });
     res.json({ success: true, refunded: prediction.stake, cashRemaining: user.cash + prediction.stake });
   } catch (err) {
     next(err);
@@ -268,10 +285,13 @@ async function collectReward(req, res, next) {
     if (!reward || reward.userId !== user.id) return res.status(404).json({ error: "Recompensa nu există." });
     if (reward.collectedAt) return res.status(409).json({ error: "Tokenul a fost deja colectat." });
 
-    const [, updated] = await prisma.$transaction([
-      prisma.user.update({ where: { id: user.id }, data: { tokens: { increment: 1 } } }),
-      prisma.predictionReward.update({ where: { id: reward.id }, data: { collectedAt: new Date() } }),
-    ]);
+    const updated = await prisma.$transaction(async (tx) => {
+      const marked = await tx.predictionReward.updateMany({ where: { id: reward.id, collectedAt: null }, data: { collectedAt: new Date() } });
+      if (marked.count !== 1) throw Object.assign(new Error("Tokenul a fost deja colectat."), { status: 409 });
+      await tx.user.update({ where: { id: user.id }, data: { tokens: { increment: 1 } } });
+      return tx.predictionReward.findUnique({ where: { id: reward.id } });
+    });
+    trackEconomy("PREDICTION_MILESTONE", { tokens: 1 });
 
     res.json({ reward: updated, tokensRemaining: user.tokens + 1 });
   } catch (err) {

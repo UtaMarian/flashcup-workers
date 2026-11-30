@@ -8,6 +8,7 @@
 const prisma = require("../config/db");
 const { getStripeClient } = require("../config/stripe");
 const logger = require("../config/logger");
+const { trackEconomy } = require("../services/analyticsService");
 
 /** Grants a fulfilled order's resources and marks it PAID. Idempotent: a
  * second delivery of the same event (Stripe retries webhooks at-least-once)
@@ -39,13 +40,14 @@ async function fulfillOrder(order, paymentIntentId) {
     }
 
     const data = {
-      cash: user.cash + fresh.grantCash,
-      energy: user.energy + fresh.grantEnergy,
-      tokens: user.tokens + fresh.grantTokens,
+      cash: { increment: fresh.grantCash },
+      energy: { increment: fresh.grantEnergy },
+      tokens: { increment: fresh.grantTokens },
     };
     if (fresh.kind === "starter") data.starterPackClaimedAt = new Date();
 
     await tx.user.update({ where: { id: user.id }, data });
+    trackEconomy("SHOP_PURCHASE", { cash: fresh.grantCash, tokens: fresh.grantTokens });
     await tx.shopOrder.update({
       where: { id: fresh.id },
       data: { status: "PAID", fulfilledAt: new Date(), stripePaymentIntentId: paymentIntentId || null },

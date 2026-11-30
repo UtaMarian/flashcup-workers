@@ -1,4 +1,5 @@
 const prisma = require("../config/db");
+const { trackEconomy } = require("../services/analyticsService");
 
 // Tokens the referrer receives once the invited account verifies its email.
 const REWARD_TOKENS = 25;
@@ -67,6 +68,7 @@ async function completeReferral(referredId) {
         data: { tokens: { increment: row.rewardTokens } },
       }),
     ]);
+    trackEconomy("REFERRAL", { tokens: row.rewardTokens });
   } catch (err) {
     console.error("[referrals] completeReferral failed:", err.message);
   }

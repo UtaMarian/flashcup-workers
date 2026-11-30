@@ -1,4 +1,5 @@
 const prisma = require("../config/db");
+const playerCard = require("../services/playerCardService");
 const { hashPassword, comparePassword } = require("../utils/password");
 const { levelFromTotalXp } = require("../utils/xp");
 const { enqueueLevelUps } = require("../services/rewardService");
@@ -6,6 +7,7 @@ const { multiplierFor } = require("../services/eventsService");
 const transferService = require("../services/transferService");
 const { getStripeClient } = require("../config/stripe");
 const { bumpMissions } = require("../services/missionsService");
+const { trackFeature, trackEconomy } = require("../services/analyticsService");
 const { syncAchievements } = require("../services/achievementsService");
 const { TRAIT_TIERS, TRAIT_RESPEC_TOKENS, parseTraits } = require("../utils/traits");
 
@@ -239,22 +241,38 @@ async function train(req, res, next) {
     // A live DOUBLE_TRAINING_XP event multiplies the XP from this session.
     const qualityMult = TRAIN_QUALITY_XP[quality] || 1;
     const xpGain = Math.round(XP_PER_SESSION * qualityMult * (await multiplierFor("DOUBLE_TRAINING_XP")));
-    const derived = levelFromTotalXp(user.xp + xpGain);
-
+    // Relative, conditional update: concurrent sessions (double tap, two
+    // tabs) each pay their own energy and can never push energy below zero or
+    // the attribute past its cap — previously both wrote the same absolute
+    // values read before the request, granting XP twice for one energy cost.
+    let derived;
     const updated = await prisma.$transaction(async (tx) => {
-      const u = await tx.user.update({
-        where: { id: user.id },
+      const r = await tx.user.updateMany({
+        where: { id: user.id, energy: { gte: ENERGY_COST_PER_SESSION }, [field]: { lt: ATTRIBUTE_CAP } },
         data: {
-          [field]: Math.min(ATTRIBUTE_CAP, user[field] + 1),
-          energy: user.energy - ENERGY_COST_PER_SESSION,
-          xp: derived.totalXp,
-          level: derived.level,
+          [field]: { increment: 1 },
+          energy: { decrement: ENERGY_COST_PER_SESSION },
+          xp: { increment: xpGain },
         },
       });
-      await enqueueLevelUps(tx, user.id, user.level, derived.level);
+      if (r.count === 0) {
+        throw Object.assign(new Error("Energie insuficientă sau atribut deja la maxim."), { status: 409 });
+      }
+      let u = await tx.user.findUnique({ where: { id: user.id } });
+      derived = levelFromTotalXp(u.xp);
+      if (derived.level !== u.level) {
+        const prevLevel = u.level;
+        u = await tx.user.update({ where: { id: user.id }, data: { level: derived.level } });
+        await enqueueLevelUps(tx, user.id, prevLevel, derived.level);
+      }
       return u;
+    }).catch((err) => {
+      if (err.status) { res.status(err.status).json({ error: err.message }); return null; }
+      throw err;
     });
+    if (!updated) return;
 
+    trackFeature("TRAIN");
     await bumpMissions(user.id, "TRAIN");
     if (quality === "perfect") await bumpMissions(user.id, "PERFECT");
 
@@ -287,10 +305,15 @@ async function chooseTrait(req, res, next) {
     }
 
     traits[tier] = trait;
-    const updated = await prisma.user.update({
-      where: { id: user.id },
+    // Conditional on the balance still covering the cost (no overdraw on concurrent requests).
+    const r = await prisma.user.updateMany({
+      where: { id: user.id, tokens: { gte: cost } },
       data: { traitsJson: JSON.stringify(traits), tokens: { decrement: cost } },
     });
+    if (r.count === 0) return res.status(409).json({ error: `Schimbarea specializării costă ${cost} tokeni.` });
+    const updated = await prisma.user.findUnique({ where: { id: user.id } });
+    trackFeature("TRAIT");
+    if (cost) trackEconomy("TRAIT_RESPEC", { tokens: -cost });
     res.json({ user: publicUser(updated), cost });
   } catch (err) {
     next(err);
@@ -357,6 +380,29 @@ async function joinTeam(req, res, next) {
 // GET /api/players/:id/profile — public player page: trophy case, team
 // history (a player can represent several teams within one season), and
 // current-season stats.
+// GET /api/players/me/card — my card + numbers already worn at my club.
+async function getMyCard(req, res, next) {
+  try {
+    const [card, taken] = await Promise.all([
+      playerCard.getCard(req.user.id),
+      playerCard.takenNumbers(req.user.teamId, req.user.id),
+    ]);
+    res.json({ card, takenNumbers: taken });
+  } catch (err) { next(err); }
+}
+
+// PATCH /api/players/me/card   { shirtNumber?: 1..99|null, shirtName?: string|null }
+async function updateMyCard(req, res, next) {
+  try {
+    const card = await playerCard.updateCard(req.user, req.body || {});
+    const taken = await playerCard.takenNumbers(req.user.teamId, req.user.id);
+    res.json({ card, takenNumbers: taken });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message, suggestions: err.suggestions });
+    next(err);
+  }
+}
+
 async function getPlayerProfile(req, res, next) {
   try {
     const user = await prisma.user.findUnique({
@@ -398,9 +444,9 @@ async function getPlayerProfile(req, res, next) {
     }
 
     const { passwordHash, ...publicFields } = user;
-    const achievements = await syncAchievements(user);
+    const [achievements, card] = await Promise.all([syncAchievements(user), playerCard.getCard(user.id)]);
 
-    res.json({ user: publicFields, trophies, teamHistory, transfers, seasonStats, achievements });
+    res.json({ user: publicFields, trophies, teamHistory, transfers, seasonStats, achievements, card });
   } catch (err) {
     next(err);
   }
@@ -409,6 +455,7 @@ async function getPlayerProfile(req, res, next) {
 // GET /api/players/me/transfer-offers — my pending transfer offers (feed)
 async function listMyTransferOffers(req, res, next) {
   try {
+    await transferService.expireStaleOffers();
     const offers = await prisma.transferOffer.findMany({
       where: { targetUserId: req.user.id, status: "PENDING" },
       include: {
@@ -418,7 +465,7 @@ async function listMyTransferOffers(req, res, next) {
       },
       orderBy: { createdAt: "desc" },
     });
-    res.json({ offers });
+    res.json({ offers: offers.map(o => ({ ...o, expiresAt: transferService.offerExpiresAt(o) })) });
   } catch (err) {
     next(err);
   }
@@ -599,11 +646,15 @@ async function buyTokenEnergy(req, res, next) {
     }
 
     const energyGained = withBonus(pack.energy, pack.bonus);
-    const updated = await prisma.user.update({
-      where: { id: user.id },
-      data: { energy: user.energy + energyGained, tokens: user.tokens - pack.tokens },
+    const r = await prisma.user.updateMany({
+      where: { id: user.id, tokens: { gte: pack.tokens } },
+      data: { energy: { increment: energyGained }, tokens: { decrement: pack.tokens } },
     });
+    if (r.count === 0) return res.status(409).json({ error: "Tokeni insuficienți pentru acest pachet." });
+    const updated = await prisma.user.findUnique({ where: { id: user.id } });
 
+    trackFeature("TOKEN_ENERGY");
+    trackEconomy("TOKEN_ENERGY", { tokens: -pack.tokens });
     res.json({
       user: publicUser(updated),
       progression: levelFromTotalXp(updated.xp),
@@ -623,15 +674,21 @@ async function claimDailyGift(req, res, next) {
       return res.status(409).json({ error: "Cadoul zilnic nu este încă disponibil.", availableAt: state.availableAt });
     }
 
-    const updated = await prisma.user.update({
-      where: { id: user.id },
+    // Compare-and-set on lastDailyGiftAt: of two concurrent claims only the
+    // first matches, so the gift can't be collected twice.
+    const r = await prisma.user.updateMany({
+      where: { id: user.id, lastDailyGiftAt: user.lastDailyGiftAt },
       data: {
-        cash: user.cash + state.cash,
-        tokens: user.tokens + state.tokens,
+        cash: { increment: state.cash },
+        tokens: { increment: state.tokens },
         lastDailyGiftAt: new Date(),
         giftStreak: state.nextStreak,
       },
     });
+    if (r.count === 0) return res.status(409).json({ error: "Cadoul zilnic a fost deja revendicat." });
+    const updated = await prisma.user.findUnique({ where: { id: user.id } });
+    trackFeature("DAILY_GIFT");
+    trackEconomy("DAILY_GIFT", { cash: state.cash, tokens: state.tokens });
     await bumpMissions(user.id, "GIFT");
 
     res.json({
@@ -646,7 +703,7 @@ async function claimDailyGift(req, res, next) {
 
 module.exports = {
   getMe, updateProfile, changePassword, train, chooseTrait, resign, joinTeam, getPlayerProfile,
-  listMyTransferOffers, acceptTransferOffer, declineTransferOffer,
+  listMyTransferOffers, acceptTransferOffer, declineTransferOffer, getMyCard, updateMyCard,
   getShop, createShopCheckout, getShopOrderStatus, buyTokenEnergy, claimDailyGift,
   markTutorialSeen, dismissManagerNotice, markPageTipSeen,
 };

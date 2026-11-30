@@ -37,6 +37,12 @@ const EVENT_TYPES = {
     scope: "MATCH_CONTRIBUTION",
     defaults: { multiplier: 2, cash: 60, energy: 15, tokens: 0 },
   },
+  DERBY_WEEK: {
+    label: "Săptămâna derby-urilor",
+    blurb: "Derby-urile (meciurile cu rivala) dau XP și recompense duble față de un derby obișnuit, iar coregrafiile din derby au influență dublă.",
+    scope: "MATCH_CONTRIBUTION",
+    defaults: { multiplier: 2 },
+  },
   DOUBLE_CHOREO_INFLUENCE: {
     label: "Influență dublă în meci",
     blurb: "Fiecare coregrafie adaugă influență dublă pentru același cost.",

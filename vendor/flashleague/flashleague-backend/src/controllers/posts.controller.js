@@ -1,4 +1,5 @@
 const prisma = require("../config/db");
+const { trackFeature } = require("../services/analyticsService");
 
 const AUTHOR_SUMMARY = { id: true, firstName: true, lastName: true, role: true };
 const TEAM_SUMMARY = { select: { id: true, name: true, colorHex: true, logoUrl: true } };
@@ -108,6 +109,7 @@ async function createPost(req, res, next) {
       return res.status(403).json({ error: "Poți posta doar pe feed-ul propriei echipe." });
     }
 
+    trackFeature("POST");
     const post = await prisma.post.create({
       data: { teamId: req.params.id, authorId: req.user.id, text: text.trim() },
       include: POST_INCLUDE,

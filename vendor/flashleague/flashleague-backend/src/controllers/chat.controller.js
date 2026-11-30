@@ -1,4 +1,5 @@
 const prisma = require("../config/db");
+const { trackFeature } = require("../services/analyticsService");
 
 // Minimal public shape for anyone shown in a friends list or a conversation.
 const PUBLIC_SELECT = {
@@ -266,6 +267,7 @@ async function sendMessage(req, res, next) {
     const other = await prisma.user.findUnique({ where: { id: otherId }, select: { id: true } });
     if (!other) return res.status(404).json({ error: "Utilizatorul nu există." });
 
+    trackFeature("DM");
     const created = await prisma.directMessage.create({
       data: { senderId: meId, recipientId: otherId, body },
     });

@@ -1,4 +1,5 @@
 const { getGameSettings, updateGameSettings } = require("../services/settingsService");
+const { getDashboardStats } = require("../services/statsService");
 
 // GET /api/admin/settings
 async function getSettings(req, res, next) {
@@ -20,4 +21,14 @@ async function patchSettings(req, res, next) {
   }
 }
 
-module.exports = { getSettings, patchSettings };
+// GET /api/admin/stats?days=30   (admin only) — the stats dashboard.
+async function getStats(req, res, next) {
+  try {
+    const days = Math.max(7, Math.min(90, Number(req.query.days) || 30));
+    res.json(await getDashboardStats(days));
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { getSettings, patchSettings, getStats };

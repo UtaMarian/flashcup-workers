@@ -1,7 +1,7 @@
 const express = require("express");
 const {
   getMe, updateProfile, changePassword, train, chooseTrait, resign, joinTeam, getPlayerProfile,
-  listMyTransferOffers, acceptTransferOffer, declineTransferOffer,
+  listMyTransferOffers, acceptTransferOffer, declineTransferOffer, getMyCard, updateMyCard,
   getShop, createShopCheckout, getShopOrderStatus, buyTokenEnergy, claimDailyGift,
   markTutorialSeen, dismissManagerNotice, markPageTipSeen,
 } = require("../controllers/players.controller");
@@ -31,6 +31,8 @@ router.get("/me/shop/orders/:sessionId", getShopOrderStatus);
 router.post("/me/shop/token-energy", buyTokenEnergy);
 router.post("/me/shop/daily-gift", claimDailyGift);
 
+router.get("/me/card", getMyCard);
+router.patch("/me/card", updateMyCard);
 router.get("/me/transfer-offers", listMyTransferOffers);
 router.post("/me/transfer-offers/:id/accept", acceptTransferOffer);
 router.post("/me/transfer-offers/:id/decline", declineTransferOffer);

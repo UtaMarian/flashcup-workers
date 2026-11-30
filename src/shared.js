@@ -24,6 +24,7 @@ const BACKEND_SRC = path.join(
 const prisma = require(path.join(BACKEND_SRC, "config/db"));
 const logger = require(path.join(BACKEND_SRC, "config/logger"));
 const matchService = require(path.join(BACKEND_SRC, "services/matchService"));
+const liveMatchService = require(path.join(BACKEND_SRC, "services/liveMatchService"));
 const eventsService = require(path.join(BACKEND_SRC, "services/eventsService"));
 const managerPollService = require(path.join(BACKEND_SRC, "services/managerPollService"));
 const dailyBonus = require(path.join(BACKEND_SRC, "utils/dailyBonus"));
@@ -32,6 +33,7 @@ module.exports = {
   prisma,
   logger,
   matchService,
+  liveMatchService,
   eventsService,
   managerPollService,
   dailyBonus,

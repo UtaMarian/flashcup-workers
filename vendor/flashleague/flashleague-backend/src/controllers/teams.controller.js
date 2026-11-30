@@ -274,7 +274,17 @@ async function getTeamProfile(req, res, next) {
 /* ---------------------------------------------------------------------------
    MANAGER ELECTION POLL  (any squad member; one open poll per team)
 --------------------------------------------------------------------------- */
-const { resolvePoll, POLL_DURATION_MS } = require("../services/managerPollService");
+const { resolvePoll, requiredRatio, POLL_DURATION_MS } = require("../services/managerPollService");
+const { getAuthority } = require("../services/authorityService");
+
+// GET /api/teams/:id/authority — public: manager authority score, tier and history.
+async function getTeamAuthority(req, res, next) {
+  try {
+    const authority = await getAuthority(req.params.id);
+    if (!authority) return res.status(404).json({ error: "Echipa nu există." });
+    res.json({ authority });
+  } catch (err) { next(err); }
+}
 
 async function memberOr403(req, res) {
   const teamId = req.params.teamId;
@@ -302,12 +312,13 @@ async function getManagerPoll(req, res, next) {
     const poll = await getActiveManagerPoll(teamId);
     if (!poll) return res.json({ poll: null });
 
-    const [candidate, startedBy, votes, eligible, myVote] = await Promise.all([
+    const [candidate, startedBy, votes, eligible, myVote, ratio] = await Promise.all([
       prisma.user.findUnique({ where: { id: poll.candidateId }, select: { id: true, firstName: true, lastName: true, position: true } }),
       prisma.user.findUnique({ where: { id: poll.startedById }, select: { firstName: true, lastName: true } }),
       prisma.managerPollVote.findMany({ where: { pollId: poll.id }, select: { choice: true } }),
       prisma.user.count({ where: { teamId, isBot: false } }),
       prisma.managerPollVote.findUnique({ where: { pollId_voterId: { pollId: poll.id, voterId: req.user.id } }, select: { choice: true } }),
+      requiredRatio(poll),
     ]);
     const yes = votes.filter(v => v.choice === "YES").length;
     const no = votes.filter(v => v.choice === "NO").length;
@@ -315,6 +326,8 @@ async function getManagerPoll(req, res, next) {
     res.json({
       poll: {
         id: poll.id,
+        kind: poll.kind,
+        requiredPct: Math.round(ratio * 100),
         candidate,
         startedBy,
         startedById: poll.startedById,
@@ -322,7 +335,8 @@ async function getManagerPoll(req, res, next) {
         closesAt: poll.closesAt,
         tally: { yes, no, eligible },
         myVote: myVote ? myVote.choice : null,
-        canManage: poll.startedById === req.user.id || req.user.role === "MANAGER",
+        // The automatic no-confidence vote can't be cancelled by anyone in the squad.
+        canManage: poll.kind !== "NO_CONFIDENCE" && (poll.startedById === req.user.id || req.user.role === "MANAGER"),
       },
     });
   } catch (err) { next(err); }
@@ -386,6 +400,7 @@ async function cancelManagerPoll(req, res, next) {
     if (!teamId) return;
     const poll = await prisma.managerPoll.findFirst({ where: { teamId, status: "OPEN" } });
     if (!poll) return res.status(404).json({ error: "Niciun sondaj activ." });
+    if (poll.kind === "NO_CONFIDENCE") return res.status(403).json({ error: "Votul de neîncredere nu poate fi anulat." });
     if (poll.startedById !== req.user.id && req.user.role !== "MANAGER") {
       return res.status(403).json({ error: "Doar cel care a pornit sondajul sau managerul îl pot anula." });
     }
@@ -396,5 +411,5 @@ async function cancelManagerPoll(req, res, next) {
 
 module.exports = {
   listTeams, getTeam, createTeam, assignLeague, updateTeam, deleteTeam, getTeamProfile,
-  getManagerPoll, startManagerPoll, voteManagerPoll, cancelManagerPoll,
+  getManagerPoll, startManagerPoll, voteManagerPoll, cancelManagerPoll, getTeamAuthority,
 };

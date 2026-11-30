@@ -1,6 +1,9 @@
 const prisma = require("../config/db");
 const { FORMATIONS } = require("../utils/formations");
-const { SQUAD_LIMIT } = require("../services/transferService");
+const {
+  SQUAD_LIMIT, OFFER_TTL_MS, expireStaleOffers, marketValue, priceVerdict, offerExpiresAt,
+} = require("../services/transferService");
+const { AUTHORITY } = require("../services/authorityService");
 
 const PLAYER_SUMMARY = {
   id: true, firstName: true, lastName: true, position: true, nationality: true,
@@ -32,6 +35,12 @@ async function kickPlayer(req, res, next) {
     }
     if (target.id === manager.id) {
       return res.status(400).json({ error: "Nu te poți exclude pe tine însuți. Folosește demisia din profil." });
+    }
+    if (manager.role === "MANAGER") {
+      const team = await prisma.team.findUnique({ where: { id: manager.teamId }, select: { managerAuthority: true } });
+      if (team && team.managerAuthority < AUTHORITY.KICK_MIN) {
+        return res.status(403).json({ error: `Autoritatea ta (${team.managerAuthority}) e sub ${AUTHORITY.KICK_MIN} — vestiarul nu mai acceptă excluderi. Câștigă meciuri ca să o refaci.` });
+      }
     }
 
     await prisma.$transaction([
@@ -251,14 +260,20 @@ function teamOr409(res, manager) {
   return manager.teamId;
 }
 
+async function shortlistIds(teamId) {
+  const rows = await prisma.transferShortlist.findMany({ where: { teamId }, select: { playerId: true } });
+  return new Set(rows.map(r => r.playerId));
+}
+
 // GET /api/manager/free-agents
 async function listFreeAgents(req, res, next) {
   try {
     const teamId = teamOr409(res, req.user);
     if (!teamId) return;
 
+    await expireStaleOffers();
     const activeSince = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
-    const [agents, myOffers] = await Promise.all([
+    const [agents, myOffers, shortlist] = await Promise.all([
       prisma.user.findMany({
         where: {
           teamId: null,
@@ -274,9 +289,17 @@ async function listFreeAgents(req, res, next) {
         where: { toTeamId: teamId, kind: "FREE_AGENT", status: "PENDING" },
         select: { id: true, targetUserId: true },
       }),
+      shortlistIds(teamId),
     ]);
     const pendingByUser = Object.fromEntries(myOffers.map(o => [o.targetUserId, o.id]));
-    res.json({ freeAgents: agents.map(a => ({ ...a, pendingOfferId: pendingByUser[a.id] || null })) });
+    res.json({
+      freeAgents: agents.map(a => ({
+        ...a,
+        marketValue: marketValue(a),
+        shortlisted: shortlist.has(a.id),
+        pendingOfferId: pendingByUser[a.id] || null,
+      })),
+    });
   } catch (err) { next(err); }
 }
 
@@ -313,17 +336,20 @@ async function listSentTransferOffers(req, res, next) {
   try {
     const teamId = teamOr409(res, req.user);
     if (!teamId) return;
-    const offers = await prisma.transferOffer.findMany({
-      where: { toTeamId: teamId },
-      include: {
-        targetUser: { select: { id: true, firstName: true, lastName: true, position: true } },
-        fromTeam: { select: { id: true, name: true, colorHex: true } },
-        listing: { select: { id: true, price: true, status: true } },
-      },
-      orderBy: { createdAt: "desc" },
-      take: 50,
-    });
-    res.json({ offers });
+    await expireStaleOffers();
+    const include = {
+      targetUser: { select: { id: true, firstName: true, lastName: true, position: true, level: true } },
+      fromTeam: { select: { id: true, name: true, colorHex: true } },
+      toTeam: { select: { id: true, name: true, colorHex: true } },
+      listing: { select: { id: true, price: true, status: true } },
+    };
+    const [sent, incoming] = await Promise.all([
+      prisma.transferOffer.findMany({ where: { toTeamId: teamId }, include, orderBy: { createdAt: "desc" }, take: 50 }),
+      // Bids other clubs made for players my club listed (the player decides).
+      prisma.transferOffer.findMany({ where: { fromTeamId: teamId, kind: "PURCHASE" }, include, orderBy: { createdAt: "desc" }, take: 50 }),
+    ]);
+    const shape = (o) => ({ ...o, expiresAt: o.status === "PENDING" ? offerExpiresAt(o) : null });
+    res.json({ offers: sent.map(shape), incoming: incoming.map(shape) });
   } catch (err) { next(err); }
 }
 
@@ -345,6 +371,8 @@ async function listTransferListings(req, res, next) {
   try {
     const teamId = teamOr409(res, req.user);
     if (!teamId) return;
+    await expireStaleOffers();
+    const shortlist = await shortlistIds(teamId);
     const listings = await prisma.transferListing.findMany({
       where: { OR: [{ status: "LISTED" }, { fromTeamId: teamId }] },
       include: {
@@ -359,6 +387,9 @@ async function listTransferListings(req, res, next) {
     res.json({
       listings: listings.map(l => ({
         ...l,
+        marketValue: marketValue(l.player),
+        verdict: priceVerdict(l.price, marketValue(l.player)),
+        shortlisted: shortlist.has(l.playerId),
         mine: l.fromTeamId === teamId,
         myPendingOfferId: l.offers[0]?.id || null,
         offers: undefined,
@@ -447,6 +478,128 @@ async function buyTransferListing(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// GET /api/manager/transfer-hub — header numbers + my squad with market values.
+async function getTransferHub(req, res, next) {
+  try {
+    const teamId = teamOr409(res, req.user);
+    if (!teamId) return;
+    await expireStaleOffers();
+    const [team, squad, myListings, pendingSent, incomingPending, alerts] = await Promise.all([
+      prisma.team.findUnique({ where: { id: teamId }, select: { budget: true, managerAuthority: true } }),
+      prisma.user.findMany({
+        where: { teamId },
+        select: { ...PLAYER_SUMMARY, role: true, isBot: true },
+        orderBy: [{ level: "desc" }, { lastName: "asc" }],
+      }),
+      prisma.transferListing.findMany({ where: { fromTeamId: teamId, status: "LISTED" }, select: { id: true, playerId: true, price: true, createdAt: true } }),
+      prisma.transferOffer.count({ where: { toTeamId: teamId, status: "PENDING" } }),
+      prisma.transferOffer.count({ where: { fromTeamId: teamId, kind: "PURCHASE", status: "PENDING" } }),
+      shortlistAvailableCount(teamId),
+    ]);
+    const listingByPlayer = Object.fromEntries(myListings.map(l => [l.playerId, l]));
+    res.json({
+      teamId,
+      budget: team.budget,
+      authority: team.managerAuthority,
+      squadCount: squad.length,
+      squadLimit: SQUAD_LIMIT,
+      offerTtlHours: OFFER_TTL_MS / 3600000,
+      counts: { listed: myListings.length, pendingSent, incomingPending, shortlistAvailable: alerts },
+      squad: squad.map(p => ({ ...p, marketValue: marketValue(p), listing: listingByPlayer[p.id] || null })),
+    });
+  } catch (err) { next(err); }
+}
+
+/** Shortlisted players who are buyable right now (listed by another club, or a free agent). */
+async function shortlistAvailableCount(teamId) {
+  const [row] = await prisma.$queryRaw`
+    SELECT COUNT(*)::int AS n FROM "TransferShortlist" s
+    JOIN "User" u ON u."id" = s."playerId"
+    WHERE s."teamId" = ${teamId}
+      AND u."teamId" IS DISTINCT FROM ${teamId}
+      AND (
+        u."teamId" IS NULL
+        OR EXISTS (SELECT 1 FROM "TransferListing" l WHERE l."playerId" = u."id" AND l."status" = 'LISTED')
+      )`;
+  return row?.n || 0;
+}
+
+// GET /api/manager/shortlist
+async function getShortlist(req, res, next) {
+  try {
+    const teamId = teamOr409(res, req.user);
+    if (!teamId) return;
+    await expireStaleOffers();
+    const rows = await prisma.transferShortlist.findMany({
+      where: { teamId },
+      orderBy: { createdAt: "desc" },
+      include: {
+        player: {
+          select: {
+            ...PLAYER_SUMMARY, teamId: true,
+            team: { select: { id: true, name: true, colorHex: true } },
+            listingsAsPlayer: { where: { status: "LISTED" }, select: { id: true, price: true, createdAt: true }, take: 1 },
+          },
+        },
+      },
+    });
+    const pending = await prisma.transferOffer.findMany({
+      where: { toTeamId: teamId, status: "PENDING", targetUserId: { in: rows.map(r => r.playerId) } },
+      select: { id: true, targetUserId: true },
+    });
+    const pendingBy = Object.fromEntries(pending.map(o => [o.targetUserId, o.id]));
+    res.json({
+      shortlist: rows.map(({ player: p, createdAt }) => {
+        const listing = p.listingsAsPlayer[0] || null;
+        const value = marketValue(p);
+        const status = p.teamId === teamId ? "IN_SQUAD"
+          : listing ? "LISTED"
+          : !p.teamId ? "FREE_AGENT"
+          : "UNAVAILABLE";
+        return {
+          addedAt: createdAt,
+          status,
+          player: { ...p, listingsAsPlayer: undefined, marketValue: value },
+          listing: listing ? { ...listing, verdict: priceVerdict(listing.price, value) } : null,
+          pendingOfferId: pendingBy[p.id] || null,
+        };
+      }),
+    });
+  } catch (err) { next(err); }
+}
+
+// POST /api/manager/shortlist   { playerId }
+async function addToShortlist(req, res, next) {
+  try {
+    const teamId = teamOr409(res, req.user);
+    if (!teamId) return;
+    const { playerId } = req.body;
+    if (!playerId) return res.status(400).json({ error: "Jucătorul este obligatoriu." });
+    const player = await prisma.user.findUnique({ where: { id: playerId }, select: { id: true, teamId: true, role: true } });
+    if (!player || !["PLAYER", "MANAGER"].includes(player.role)) return res.status(404).json({ error: "Jucătorul nu există." });
+    if (player.teamId === teamId) return res.status(400).json({ error: "Jucătorul este deja în lotul tău." });
+    if ((await prisma.transferShortlist.count({ where: { teamId } })) >= 50) {
+      return res.status(409).json({ error: "Shortlist-ul are deja 50 de jucători." });
+    }
+    await prisma.transferShortlist.upsert({
+      where: { teamId_playerId: { teamId, playerId } },
+      update: {},
+      create: { teamId, playerId, addedById: req.user.id },
+    });
+    res.status(201).json({ success: true });
+  } catch (err) { next(err); }
+}
+
+// DELETE /api/manager/shortlist/:playerId
+async function removeFromShortlist(req, res, next) {
+  try {
+    const teamId = teamOr409(res, req.user);
+    if (!teamId) return;
+    await prisma.transferShortlist.deleteMany({ where: { teamId, playerId: req.params.playerId } });
+    res.json({ success: true });
+  } catch (err) { next(err); }
+}
+
 // PATCH /api/manager/team   { colorHex?, colorHex2? }   (manager only — own team)
 // Lets the elected manager pick the club's two kit colours. `colorHex2` may be
 // cleared by sending null / "".
@@ -480,4 +633,5 @@ module.exports = {
   kickPlayer, getLineup, saveLineup, getScouting, updateTeamColors,
   listFreeAgents, sendTransferOffer, listSentTransferOffers, cancelTransferOffer,
   listTransferListings, createTransferListing, withdrawTransferListing, buyTransferListing,
+  getTransferHub, getShortlist, addToShortlist, removeFromShortlist,
 };

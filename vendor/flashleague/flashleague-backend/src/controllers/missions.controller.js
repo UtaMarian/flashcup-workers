@@ -1,6 +1,6 @@
 const { levelFromTotalXp } = require("../utils/xp");
 const { listMissions, claimMission } = require("../services/missionsService");
-const { syncAchievements } = require("../services/achievementsService");
+const { syncAchievements, claimAchievementReward } = require("../services/achievementsService");
 
 function publicUser(user) {
   const { passwordHash, ...rest } = user;
@@ -38,4 +38,18 @@ async function getMyAchievements(req, res, next) {
   }
 }
 
-module.exports = { getMyMissions, claim, getMyAchievements };
+// POST /api/missions/achievements/:key/claim
+// Collects an unlocked achievement's one-time reward.
+async function claimAchievement(req, res, next) {
+  try {
+    const { reward, user } = await claimAchievementReward(req.user, req.params.key);
+    res.json({
+      reward, user: publicUser(user), progression: levelFromTotalXp(user.xp),
+      achievements: await syncAchievements(user),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { getMyMissions, claim, getMyAchievements, claimAchievement };

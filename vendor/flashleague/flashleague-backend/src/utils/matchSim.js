@@ -473,7 +473,22 @@ function simulateShootout(homeSquad, awaySquad, homeEdge = 0.5, first = {}) {
   return { homeScore: score.HOME, awayScore: score.AWAY, homeWins: score.HOME > score.AWAY, kicks };
 }
 
+/**
+ * A "crowd goal" earned by chanting fans during a live match broadcast
+ * (services/liveMatchService.js). Scorer/assister are drawn with the same
+ * position + skill weighting as regular goals; players in `excludeIds`
+ * (already sent off) can't be involved.
+ */
+function buildCrowdGoal(squad, teamId, minute, excludeIds = []) {
+  const available = squad.filter(p => !excludeIds.includes(p.id));
+  const scorer = pickWeightedPlayer(available, SCORER_WEIGHTS, finishing);
+  const assist = Math.random() < 0.6
+    ? pickWeightedPlayer(available.filter(p => p.id !== scorer?.id), ASSIST_WEIGHTS, creativity)
+    : null;
+  return { minute, type: "GOAL", detail: "CROWD", teamId, scorerId: scorer?.id || null, assistId: assist?.id || null };
+}
+
 module.exports = {
   simulateMatch, simulateShootout, expectedGoals, outcomeProbabilities,
-  averageLevel, totalLevel, fitness,
+  averageLevel, totalLevel, fitness, buildCrowdGoal,
 };

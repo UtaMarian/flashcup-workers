@@ -18,6 +18,7 @@ require("dotenv").config();
 
 const prisma = require("../src/config/db");
 const seasonService = require("../src/services/seasonService");
+const seasonEmail = require("../src/utils/seasonEmail");
 
 function dbTarget() {
   try {
@@ -56,6 +57,12 @@ async function main() {
   const result = await seasonService.closeGlobalSeason();
   console.log(`Gata în ${((Date.now() - started) / 1000).toFixed(1)} s:`);
   console.log(JSON.stringify(result, null, 2));
+
+  // Same announcement the admin endpoint sends — awaited here so the process
+  // doesn't disconnect/exit mid-batch.
+  console.log("\nTrimit emailul de anunț pentru noul sezon...");
+  const summary = await seasonEmail.notifyNewSeason(result);
+  console.log(`Emailuri: ${JSON.stringify(summary)}`);
 }
 
 main()

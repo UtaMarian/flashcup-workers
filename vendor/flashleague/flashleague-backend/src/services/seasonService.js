@@ -1,4 +1,5 @@
 const prisma = require("../config/db");
+const { trackEconomy } = require("./analyticsService");
 const { generateRoundRobin, generateKnockoutBracket } = require("../utils/fixtures");
 const { generateKickoffTimes, addDays } = require("../utils/matchTimes");
 const { getGameSettings } = require("./settingsService");
@@ -464,6 +465,8 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
     for (const p of roster) {
       await tx.user.update({ where: { id: p.id }, data: { cash: { increment: playerCash } } });
     }
+    const realPlayers = roster.filter(p => !p.isBot).length;
+    if (realPlayers) trackEconomy("LEAGUE_PRIZE", { cash: playerCash * realPlayers });
   }
 
   const championTeamId = standings[0]?.team.id;
@@ -684,6 +687,7 @@ async function closeGlobalSeason() {
 
     // Top-3 global team influence leaderboard prizes (across every competition this season).
     await awardGlobalTeamInfluencePrizes(tx, season);
+    await require("./authorityService").awardSeasonAuthorityBonus(tx);
 
     if (championsPool.length >= 2) {
       const championsCup = await buildKnockoutLeague(tx, {
@@ -814,8 +818,10 @@ async function awardCupTrophyAtFinal(league) {
         for (const teamId of tier.teamIds) {
           if (tier.team > 0) await tx.team.update({ where: { id: teamId }, data: { budget: { increment: tier.team } } });
           if (tier.player > 0) {
-            const roster = await tx.user.findMany({ where: { teamId, status: "ACTIVE" }, select: { id: true } });
+            const roster = await tx.user.findMany({ where: { teamId, status: "ACTIVE" }, select: { id: true, isBot: true } });
             for (const p of roster) await tx.user.update({ where: { id: p.id }, data: { cash: { increment: tier.player } } });
+            const realPlayers = roster.filter(p => !p.isBot).length;
+            if (realPlayers) trackEconomy("CUP_PRIZE", { cash: tier.player * realPlayers });
           }
         }
       }

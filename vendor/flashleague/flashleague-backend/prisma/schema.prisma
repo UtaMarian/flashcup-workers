@@ -124,6 +124,9 @@ model User {
   traitsJson           String?
   missionProgress      MissionProgress[]
   achievements         Achievement[]
+  matchChants          MatchChant[]       @relation("MatchChants")
+  matchChatMessages    MatchChatMessage[] @relation("MatchChatMessages")
+  activityDays         UserActivityDay[]  @relation("ActivityDays")
   // One-time discounted Starter Pack purchase. Null = still available.
   starterPackClaimedAt DateTime?
   // One-time onboarding tutorial. Null until the player dismisses it.
@@ -133,6 +136,14 @@ model User {
   managerElectedAt DateTime?
   // JSON array of page ids whose one-time "coach tip" the player has dismissed.
   pageTipsSeenJson String @default("[]")
+
+  // Player card (no photo — identity is the club shirt). shirtNumber is unique
+  // within the current team (partial unique index + a trigger that clears it
+  // when the player joins a club where that number is taken). shirtName is the
+  // optional name printed on the back of the shirt (defaults to lastName).
+  shirtNumber Int?
+  shirtName   String?
+  matchRatings MatchPlayerRating[]
 
   // Attributes — trained individually (energy per session), grinding up to 1000.
   attrSpeed     Int @default(30)
@@ -186,11 +197,13 @@ model User {
   managerPollsAsCandidate ManagerPoll[]     @relation("PollCandidate")
   managerPollsStarted     ManagerPoll[]     @relation("PollStarter")
   managerPollVotes        ManagerPollVote[] @relation("PollVotes")
+  shortlistedBy           TransferShortlist[] @relation("ShortlistPlayer")
 
   eventsCreated GameEvent[]      @relation("EventCreator")
   eventClaims   GameEventClaim[] @relation("EventClaims")
 
   contactMessages ContactMessage[] @relation("ContactAuthor")
+  contactReplies  ContactReply[]   @relation("ContactReplyAdmin")
 
   friendRequestsSent     Friendship[]    @relation("FriendRequester")
   friendRequestsReceived Friendship[]    @relation("FriendAddressee")
@@ -255,6 +268,11 @@ model Team {
   // season-end prize money (src/services/seasonService.js).
   budget Int @default(100000)
 
+  // Authority of the current manager, 0-100 (src/services/authorityService.js).
+  // Moves with results; >=70 earns perks, <40 blocks kicks, <20 triggers an
+  // automatic no-confidence vote. Reset to 50 whenever the manager changes.
+  managerAuthority Int @default(50)
+
   createdAt DateTime @default(now())
 
   players            User[]              @relation("CurrentSquad")
@@ -275,6 +293,8 @@ model Team {
   transfersIn        Transfer[]          @relation("TransferToTeam")
   transfersOut       Transfer[]          @relation("TransferFromTeam")
   managerPolls       ManagerPoll[]       @relation("TeamManagerPolls")
+  authorityLog       ManagerAuthorityLog[]
+  shortlist          TransferShortlist[]
 
   @@index([leagueId])
 }
@@ -442,8 +462,92 @@ model Match {
   predictions     Prediction[]
   rewards         MatchReward[]
 
+  // Live broadcast window (status = LIVE). The base result is simulated at
+  // kickoff and kept server-side in liveStateJson (events, squads, crowd
+  // goals); clients only ever see the events up to the current live minute.
+  // At liveEndsAt the match is finalized and becomes PLAYED.
+  liveStartedAt DateTime?
+  liveEndsAt    DateTime?
+  liveStateJson String?
+  chants        MatchChant[]
+  chatMessages  MatchChatMessage[]
+
   @@index([leagueId, round])
   @@index([status, scheduledAt])
+  playerRatings MatchPlayerRating[]
+}
+
+// One "chant" a fan sends during a live match. Chants collected in one
+// segment (0-30', 30-60') can earn their side a crowd goal in the next one.
+model MatchChant {
+  id      String @id @default(cuid())
+  matchId String
+  match   Match  @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User   @relation("MatchChants", fields: [userId], references: [id])
+  teamId  String
+  segment Int    // 1 | 2 | 3
+  // 1..MAX_CHANTS_PER_MATCH — unique per (match, user), so the per-match
+  // chant limit holds even under concurrent requests.
+  slot    Int
+
+  createdAt DateTime @default(now())
+
+  @@unique([matchId, userId, slot])
+  @@index([matchId, segment, teamId])
+  @@index([matchId, userId])
+  @@index([userId])
+}
+
+// Live match chat — home fans vs away fans.
+model MatchChatMessage {
+  id      String  @id @default(cuid())
+  matchId String
+  match   Match   @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User    @relation("MatchChatMessages", fields: [userId], references: [id])
+  teamId  String? // the author's side (home/away team id) at send time
+  text    String
+
+  createdAt DateTime @default(now())
+
+  @@index([matchId, createdAt])
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// ANALYTICS — daily aggregates for the admin stats dashboard.
+// ---------------------------------------------------------------------------
+
+// One row per real (non-bot) user per day they made an authenticated request.
+model UserActivityDay {
+  userId String
+  user   User     @relation("ActivityDays", fields: [userId], references: [id], onDelete: Cascade)
+  day    DateTime @db.Date
+
+  @@id([userId, day])
+  @@index([day])
+}
+
+// How many times a feature was used per day (TRAIN, CHOREO, PREDICT, CHANT…).
+model FeatureUsageDay {
+  day     DateTime @db.Date
+  feature String
+  count   Int      @default(0)
+
+  @@id([day, feature])
+}
+
+// Cash / tokens entering (amount > 0) or leaving (amount < 0) player wallets,
+// aggregated per day, currency and reason (DAILY_GIFT, CHOREO, MATCH_REWARD…).
+model EconomyDay {
+  day      DateTime @db.Date
+  currency String   // CASH | TOKENS
+  reason   String
+  amount   BigInt   @default(0)
+  events   Int      @default(0)
+
+  @@id([day, currency, reason])
 }
 
 // One user's 1/X/2 pick for a match, staked at a flat cash amount determined
@@ -693,8 +797,13 @@ model Choreography {
   cost      Int    // total cash spent (color=10, letter/number=30 per cell)
   influence Float  // cost * (author level * 0.3) at creation time
 
+  // Client-generated idempotency key — a retried POST (slow/flaky network)
+  // with the same key returns the original row instead of charging twice.
+  clientRequestId String?
+
   createdAt DateTime @default(now())
 
+  @@unique([authorId, clientRequestId])
   @@index([matchId, teamId])
   @@index([matchId, authorId])
 }
@@ -834,6 +943,10 @@ model GameSettings {
   defaultQualifyChampionsSlots     Int     @default(2)
   defaultQualifyInternationalSlots Int     @default(2)
 
+  // Real-time length of a match's live broadcast window. 0 = matches resolve
+  // instantly at kickoff (the pre-live behaviour).
+  liveMatchMinutes Int @default(15)
+
   updatedAt DateTime @updatedAt
 }
 
@@ -958,6 +1071,7 @@ model TransferOffer {
 
   @@index([targetUserId, status])
   @@index([toTeamId, status])
+  @@index([status, createdAt])
 }
 
 model Transfer {
@@ -997,6 +1111,10 @@ model ManagerPoll {
   startedById String
   startedBy   User   @relation("PollStarter", fields: [startedById], references: [id])
 
+  // ELECTION — candidate becomes manager if it passes.
+  // NO_CONFIDENCE — started automatically when authority drops below 20;
+  //   candidate is the sitting manager, YES = remove them.
+  kind   String @default("ELECTION")
   status String @default("OPEN") // OPEN | PASSED | FAILED | CANCELLED
 
   createdAt  DateTime  @default(now())
@@ -1090,11 +1208,32 @@ model ContactMessage {
   status    String    @default("NEW") // NEW | READ | RESOLVED
   handledAt DateTime?
 
+  replies ContactReply[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([status, createdAt])
   @@index([userId])
+}
+
+// An admin's email reply to a ContactMessage. The reply is emailed to the
+// message's `email`; `emailDelivered` is false when SMTP isn't configured or
+// the send failed (the reply is still stored and shown in the admin panel).
+model ContactReply {
+  id        String         @id @default(cuid())
+  messageId String
+  message   ContactMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  adminId   String?
+  admin     User?          @relation("ContactReplyAdmin", fields: [adminId], references: [id])
+
+  body           String
+  emailDelivered Boolean @default(false)
+  emailError     String?
+
+  createdAt DateTime @default(now())
+
+  @@index([messageId, createdAt])
 }
 
 // Player-facing "Update log" (changelog). Seeded from the built-in version
@@ -1247,6 +1386,66 @@ model Achievement {
 
   key        String
   unlockedAt DateTime @default(now())
+  // When the badge's one-time reward (achievementsService ACHIEVEMENTS[].reward)
+  // was collected. Null = still claimable.
+  rewardClaimedAt DateTime?
 
   @@unique([userId, key])
+}
+
+// ---------------------------------------------------------------------------
+// MANAGER AUTHORITY LOG — every change to Team.managerAuthority, newest first
+// on the club page ("−3 · Înfrângere vs Rapid").
+// ---------------------------------------------------------------------------
+model ManagerAuthorityLog {
+  id        String   @id @default(cuid())
+  teamId    String
+  team      Team     @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  managerId String
+  delta     Int
+  value     Int      // authority after the change
+  reason    String   // WIN | LOSS | DERBY_WIN | DERBY_LOSS | ELECTED | SURVIVED_VOTE | SEASON_BONUS
+  label     String?  // free context, e.g. opponent name
+  matchId   String?
+  createdAt DateTime @default(now())
+
+  @@index([teamId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// TRANSFER SHORTLIST — players a club is watching. The transfer hub flags
+// shortlisted players the moment they are listed or become free agents.
+// ---------------------------------------------------------------------------
+model TransferShortlist {
+  id        String   @id @default(cuid())
+  teamId    String
+  team      Team     @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  playerId  String
+  player    User     @relation("ShortlistPlayer", fields: [playerId], references: [id], onDelete: Cascade)
+  addedById String
+  createdAt DateTime @default(now())
+
+  @@unique([teamId, playerId])
+  @@index([playerId])
+}
+
+// ---------------------------------------------------------------------------
+// MATCH PLAYER RATING — 6.0–10.0 per player per match, stored ×10 as an int
+// (60..100). Written once at the final whistle (matchService.persistFinalResult).
+// ---------------------------------------------------------------------------
+model MatchPlayerRating {
+  id        String   @id @default(cuid())
+  matchId   String
+  match     Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  teamId    String
+  position  String?
+  rating    Int      // ×10 → 60..100
+  goals     Int      @default(0)
+  assists   Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@unique([matchId, userId])
+  @@index([userId, createdAt])
 }
