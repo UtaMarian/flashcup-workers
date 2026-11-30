@@ -1,26 +1,31 @@
-// Thin wrapper around Nodemailer.
+// Outgoing email. Two transports, picked from the environment:
 //
-// Configure an SMTP provider through the environment (any provider works —
-// Gmail, Resend, SendGrid, Mailgun, Brevo, Amazon SES, …):
+// 1) Resend HTTP API (preferred) — set RESEND_API_KEY. Sends over HTTPS
+//    (port 443), so it works on hosts that block outbound SMTP. Render's FREE
+//    web services block ports 25/465/587 since Sept 2025 → SMTP times out there.
 //
-//   SMTP_HOST=smtp.example.com
-//   SMTP_PORT=587
-//   SMTP_SECURE=false          # true for port 465
-//   SMTP_USER=apikey-or-login  # optional — omit for an auth-less relay (e.g. Mailpit in local Docker)
-//   SMTP_PASS=secret
-//   MAIL_FROM="Flash Cup <no-reply@yourdomain.com>"
-//   MAIL_REPLY_TO=support@yourdomain.com   # optional — where user replies land
-//   SMTP_RATE_LIMIT=2          # optional — max emails/second (Resend default limit is 2/s)
+//      RESEND_API_KEY=re_...
+//      MAIL_FROM="Flash Cup <no-reply@yourdomain.com>"   # domain verified in Resend
 //
-// Resend over SMTP: SMTP_HOST=smtp.resend.com, SMTP_PORT=465, SMTP_SECURE=true,
-// SMTP_USER=resend, SMTP_PASS=<Resend API key>, MAIL_FROM on a verified domain.
+// 2) SMTP via Nodemailer — any provider (Resend, Gmail, SendGrid, Brevo, SES…):
 //
-// When SMTP is NOT configured, emails are printed to the server console instead
-// (handy for local development) and `sendMail` still resolves.
+//      SMTP_HOST=smtp.resend.com
+//      SMTP_PORT=465               # Resend also listens on 2465 (SSL) / 2587 (STARTTLS)
+//      SMTP_SECURE=true            # true for 465 / 2465
+//      SMTP_USER=resend            # optional — omit for an auth-less relay (Mailpit locally)
+//      SMTP_PASS=re_...
+//
+// Shared, optional:
+//      MAIL_REPLY_TO=support@yourdomain.com   # where user replies land
+//      SMTP_RATE_LIMIT=8                      # max emails/second (Resend default limit: 10/s per team)
+//
+// With neither configured, emails are printed to the console and sendMail
+// still resolves with { delivered: false }.
 
 const nodemailer = require("nodemailer");
 
 const {
+  RESEND_API_KEY,
   SMTP_HOST,
   SMTP_PORT,
   SMTP_SECURE,
@@ -32,22 +37,25 @@ const {
 } = process.env;
 
 const rateLimit = Math.trunc(Number(SMTP_RATE_LIMIT)) || 0;
-
+const useResendApi = !!RESEND_API_KEY;
 const smtpConfigured = !!(SMTP_HOST && SMTP_PORT);
+const provider = useResendApi ? "resend-api" : smtpConfigured ? "smtp" : "none";
 
 let transporter = null;
-if (smtpConfigured) {
+if (!useResendApi && smtpConfigured) {
   transporter = nodemailer.createTransport({
     host: SMTP_HOST,
     port: Number(SMTP_PORT),
-    secure: String(SMTP_SECURE).toLowerCase() === "true" || Number(SMTP_PORT) === 465,
+    secure: String(SMTP_SECURE).toLowerCase() === "true" || [465, 2465].includes(Number(SMTP_PORT)),
     auth: SMTP_USER && SMTP_PASS ? { user: SMTP_USER, pass: SMTP_PASS } : undefined,
     // Reuse a few SMTP connections instead of a handshake per message —
     // matters for bulk sends (season announcements).
     pool: true,
     maxConnections: rateLimit ? Math.min(3, rateLimit) : 3,
-    // Throttle bulk sends to the provider limit (e.g. Resend 2/s) instead of
-    // getting 429s mid-batch.
+    // Fail fast (instead of hanging ~2 min) when the host blocks SMTP.
+    connectionTimeout: 15000,
+    greetingTimeout: 10000,
+    // Throttle bulk sends to the provider limit instead of getting 429s mid-batch.
     ...(rateLimit ? { rateDelta: 1000, rateLimit } : {}),
   });
 }
@@ -64,11 +72,49 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+// Simple start-time spacing for the HTTP transport: at most `rateLimit`
+// requests begin per second (Nodemailer's pool does this for SMTP itself).
+let nextSlot = 0;
+async function throttle() {
+  if (!rateLimit) return;
+  const gap = 1000 / rateLimit;
+  const now = Date.now();
+  const at = Math.max(now, nextSlot);
+  nextSlot = at + gap;
+  if (at > now) await new Promise(r => setTimeout(r, at - now));
+}
+
+async function sendViaResend({ to, subject, text, html, replyTo }) {
+  await throttle();
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${RESEND_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: FROM,
+      to: [to],
+      subject,
+      text,
+      html,
+      ...(replyTo || MAIL_REPLY_TO ? { reply_to: replyTo || MAIL_REPLY_TO } : {}),
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    let detail = "";
+    try { const j = await res.json(); detail = j.message || j.error || JSON.stringify(j); } catch { /* not JSON */ }
+    throw new Error(`Resend ${res.status}: ${detail || res.statusText}`);
+  }
+}
+
 /** @returns {Promise<{ delivered: boolean }>} */
 async function sendMail({ to, subject, text, html, replyTo }) {
+  if (useResendApi) {
+    await sendViaResend({ to, subject, text, html, replyTo });
+    return { delivered: true };
+  }
   if (!transporter) {
     console.log(
-      `\n[mailer] SMTP neconfigurat — email NEtrimis.\n  Către: ${to}\n  Subiect: ${subject}\n  ${text}\n`
+      `\n[mailer] Email neconfigurat (nici RESEND_API_KEY, nici SMTP) — email NEtrimis.\n  Către: ${to}\n  Subiect: ${subject}\n  ${text}\n`
     );
     return { delivered: false };
   }
@@ -104,4 +150,16 @@ async function sendBulk(recipients, build, { concurrency = 5, logger = console }
   return { total: recipients.length, delivered, failed };
 }
 
-module.exports = { sendMail, sendBulk, escapeHtml, smtpConfigured };
+/** For the admin "test email" button — which transport is active (no secrets). */
+function mailerInfo() {
+  return {
+    provider,
+    from: FROM,
+    replyTo: MAIL_REPLY_TO || null,
+    smtp: provider === "smtp" ? { host: SMTP_HOST, port: Number(SMTP_PORT), auth: !!(SMTP_USER && SMTP_PASS) } : null,
+    rateLimit: rateLimit || null,
+  };
+}
+
+// `smtpConfigured` keeps its historical meaning for callers: "real email delivery is set up".
+module.exports = { sendMail, sendBulk, escapeHtml, smtpConfigured: provider !== "none", mailerInfo };

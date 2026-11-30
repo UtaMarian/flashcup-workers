@@ -154,7 +154,7 @@ async function replyToMessage(req, res, next) {
     let emailError = null;
     try {
       ({ delivered: emailDelivered } = await sendMail(buildReplyEmail(msg, body, req.user)));
-      if (!emailDelivered) emailError = "SMTP neconfigurat";
+      if (!emailDelivered) emailError = "Email neconfigurat (RESEND_API_KEY sau SMTP_HOST/SMTP_PORT lipsesc)";
     } catch (err) {
       emailError = String(err.message || err).slice(0, 300);
       logger.error({ err: emailError, messageId: msg.id }, "[contact] reply email failed");
