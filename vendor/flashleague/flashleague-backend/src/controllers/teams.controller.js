@@ -277,6 +277,27 @@ async function getTeamProfile(req, res, next) {
 const { resolvePoll, requiredRatio, POLL_DURATION_MS } = require("../services/managerPollService");
 const { getAuthority } = require("../services/authorityService");
 
+// GET /api/teams/:id/matches?status= — every match of this team in the current
+// season, across ALL competitions (league, national cup, continental cups and
+// both supercups). Falls back to ACTIVE competitions if no season is active.
+async function getTeamMatches(req, res, next) {
+  try {
+    const teamId = req.params.id;
+    const season = await prisma.season.findFirst({ where: { status: "ACTIVE" }, select: { id: true } });
+    const statuses = String(req.query.status || "").split(",").map(s => s.trim()).filter(Boolean);
+    const matches = await prisma.match.findMany({
+      where: {
+        OR: [{ homeTeamId: teamId }, { awayTeamId: teamId }],
+        league: season ? { seasonId: season.id } : { status: "ACTIVE" },
+        ...(statuses.length ? { status: { in: statuses } } : {}),
+      },
+      include: { homeTeam: true, awayTeam: true, league: { select: { id: true, type: true, name: true } } },
+      orderBy: { scheduledAt: "asc" },
+    });
+    res.json({ matches });
+  } catch (err) { next(err); }
+}
+
 // GET /api/teams/:id/authority — public: manager authority score, tier and history.
 async function getTeamAuthority(req, res, next) {
   try {
@@ -411,5 +432,5 @@ async function cancelManagerPoll(req, res, next) {
 
 module.exports = {
   listTeams, getTeam, createTeam, assignLeague, updateTeam, deleteTeam, getTeamProfile,
-  getManagerPoll, startManagerPoll, voteManagerPoll, cancelManagerPoll, getTeamAuthority,
+  getManagerPoll, startManagerPoll, voteManagerPoll, cancelManagerPoll, getTeamAuthority, getTeamMatches,
 };

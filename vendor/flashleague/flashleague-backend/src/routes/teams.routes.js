@@ -1,7 +1,7 @@
 const express = require("express");
 const {
   listTeams, getTeam, createTeam, assignLeague, updateTeam, deleteTeam, getTeamProfile,
-  getManagerPoll, startManagerPoll, voteManagerPoll, cancelManagerPoll, getTeamAuthority,
+  getManagerPoll, startManagerPoll, voteManagerPoll, cancelManagerPoll, getTeamAuthority, getTeamMatches,
 } = require("../controllers/teams.controller");
 const { listPosts, createPost, getTeamFeed } = require("../controllers/posts.controller");
 const { authenticate } = require("../middleware/auth");
@@ -14,6 +14,7 @@ router.get("/", listTeams);
 router.get("/:id", getTeam);
 router.get("/:id/profile", getTeamProfile);
 router.get("/:id/authority", getTeamAuthority);
+router.get("/:id/matches", getTeamMatches);
 
 // Admin-only writes.
 router.post("/", authenticate, requireRole("ADMIN"), createTeam);
