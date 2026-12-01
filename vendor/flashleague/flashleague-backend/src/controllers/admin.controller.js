@@ -1,5 +1,6 @@
 const { getGameSettings, updateGameSettings } = require("../services/settingsService");
 const { getDashboardStats } = require("../services/statsService");
+const prisma = require("../config/db");
 
 // GET /api/admin/settings
 async function getSettings(req, res, next) {
@@ -54,5 +55,67 @@ async function testEmail(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// GET /api/admin/system-status — backend (+ DB ping) and worker health.
+// The worker is checked with a plain GET on WORKER_URL (its health endpoint).
+// Accepts a bare FQDN ("flashcup-workers.onrender.com") or a full URL.
+const STARTED_AT = new Date();
+function workerUrl() {
+  const raw = String(process.env.WORKER_URL || "").trim();
+  if (!raw) return null;
+  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+}
+async function systemStatus(req, res, next) {
+  try {
+    const t0 = Date.now();
+    let db;
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      db = { ok: true, ms: Date.now() - t0 };
+    } catch (err) {
+      db = { ok: false, ms: Date.now() - t0, error: String(err.message || err).slice(0, 200) };
+    }
+    const backend = {
+      ok: db.ok,
+      uptimeSec: Math.round(process.uptime()),
+      startedAt: STARTED_AT,
+      node: process.version,
+      env: process.env.NODE_ENV || "development",
+      db,
+    };
+
+    const url = workerUrl();
+    let worker = { configured: false };
+    if (url) {
+      const w0 = Date.now();
+      try {
+        // Generous timeout: a sleeping free-tier instance can take ~30s to wake.
+        const r = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { "User-Agent": "flashcup-admin-status" } });
+        let body = null;
+        try { body = await r.json(); } catch { /* non-JSON health page */ }
+        worker = {
+          configured: true,
+          host: new URL(url).host,
+          ok: r.ok && (!body || body.status === "ok"),
+          status: r.status,
+          ms: Date.now() - w0,
+          uptimeSec: body?.uptimeSec ?? null,
+        };
+      } catch (err) {
+        worker = {
+          configured: true,
+          host: (() => { try { return new URL(url).host; } catch { return url; } })(),
+          ok: false,
+          ms: Date.now() - w0,
+          error: err.name === "TimeoutError" ? "Nu a răspuns în 30s (poate e oprit sau „adormit” pe planul gratuit)"
+            : ({ ECONNREFUSED: "Conexiune refuzată — serviciul nu ascultă", ENOTFOUND: "Host inexistent — verifică WORKER_URL", EAI_AGAIN: "Host inexistent — verifică WORKER_URL", ECONNRESET: "Conexiune întreruptă" }[err.cause?.code])
+            || String(err.cause?.message || err.message || err).slice(0, 200),
+        };
+      }
+    }
+    res.json({ backend, worker, checkedAt: new Date() });
+  } catch (err) { next(err); }
+}
+
 module.exports = {
+  systemStatus,
   testEmail, getSettings, patchSettings, getStats };
