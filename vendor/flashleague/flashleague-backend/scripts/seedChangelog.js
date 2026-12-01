@@ -30,7 +30,7 @@ const SEED = [
         },
         {
           "type": "new",
-          "text": "Cardul de jucător: alege-ți numărul și numele de pe tricou. Cardul arată nivelul general (OVR), o ramă după nivel (Bronz, Argint, Aur, Legendă) și forma ta din ultimele meciuri."
+          "text": "Cardul de jucător: alege-ți numărul și numele de pe tricou. Cardul arată nivelul tău, o ramă după nivel (Bronz, Argint, Aur, Legendă) și forma ta din ultimele meciuri."
         },
         {
           "type": "new",
@@ -96,7 +96,7 @@ const SEED = [
         },
         {
           "type": "new",
-          "text": "Player card: pick your shirt number and name. The card shows your overall rating (OVR), a frame based on your level (Bronze, Silver, Gold, Legend) and your recent form."
+          "text": "Player card: pick your shirt number and name. The card shows your level, a frame based on it (Bronze, Silver, Gold, Legend) and your recent form."
         },
         {
           "type": "new",
