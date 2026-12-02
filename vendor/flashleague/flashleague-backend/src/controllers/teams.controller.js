@@ -291,7 +291,11 @@ async function getTeamMatches(req, res, next) {
         league: season ? { seasonId: season.id } : { status: "ACTIVE" },
         ...(statuses.length ? { status: { in: statuses } } : {}),
       },
-      include: { homeTeam: true, awayTeam: true, league: { select: { id: true, type: true, name: true } } },
+      include: {
+        homeTeam: { select: { id: true, name: true, city: true, colorHex: true, colorHex2: true, logoUrl: true, rivalTeamId: true, leagueId: true } },
+        awayTeam: { select: { id: true, name: true, city: true, colorHex: true, colorHex2: true, logoUrl: true, rivalTeamId: true, leagueId: true } },
+        league: { select: { id: true, type: true, name: true } },
+      },
       orderBy: { scheduledAt: "asc" },
     });
     res.json({ matches });

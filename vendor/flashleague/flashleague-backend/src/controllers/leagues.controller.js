@@ -10,6 +10,8 @@ const { getOrSet } = require("../utils/cache");
 // simulated (at most once a minute, from the cron worker) — a short TTL
 // cache avoids recomputing them on every request from Dashboard/Competitions.
 const BOARD_CACHE_TTL_MS = 20 * 1000;
+// Team fields match lists render (badge, colours, derby flag) — not budget etc.
+const TEAM_LIST_SELECT = { id: true, name: true, city: true, colorHex: true, colorHex2: true, logoUrl: true, rivalTeamId: true, leagueId: true };
 
 /**
  * Creates the auto-generated "Cupa Națională" knockout league that accompanies
@@ -38,10 +40,15 @@ async function createInternalCupForLeague(tx, league, teamIds, startDate, settin
 }
 
 // GET /api/leagues
+// ?slim=1 skips the full team rows (only a team count) — what the
+// Competitions dropdown needs; admin screens keep the full payload.
 async function listLeagues(req, res, next) {
   try {
+    const slim = req.query.slim === "1";
     const leagues = await prisma.league.findMany({
-      include: { teams: true, _count: { select: { matches: true } } },
+      include: slim
+        ? { _count: { select: { matches: true, teams: true } } }
+        : { teams: true, _count: { select: { matches: true } } },
       orderBy: { createdAt: "asc" },
     });
     res.json({ leagues });
@@ -287,11 +294,13 @@ async function getStandings(req, res, next) {
 async function getMatches(req, res, next) {
   try {
     const { status } = req.query;
-    const matches = await prisma.match.findMany({
+    // Short cache: a league's fixture list only changes when a match is
+    // played / goes live (worker, once a minute).
+    const matches = await getOrSet(`league-matches:${req.params.id}:${status || ""}`, 10 * 1000, () => prisma.match.findMany({
       where: { leagueId: req.params.id, ...(status ? { status } : {}) },
-      include: { homeTeam: true, awayTeam: true, league: { select: { type: true, name: true } } },
+      include: { homeTeam: { select: TEAM_LIST_SELECT }, awayTeam: { select: TEAM_LIST_SELECT }, league: { select: { type: true, name: true } } },
       orderBy: [{ round: "asc" }, { scheduledAt: "asc" }],
-    });
+    }));
     res.json({ matches });
   } catch (err) {
     next(err);

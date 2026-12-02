@@ -642,16 +642,16 @@ async function closeGlobalSeason() {
   const nationalSupercups = [];
 
   await prisma.$transaction(async (tx) => {
+    const pendingNationalSupercups = [];
     const nextSeason = await tx.season.create({ data: { number: season.number + 1, status: "ACTIVE" } });
 
     const startDate = new Date();
     startDate.setHours(0, 0, 0, 0);
     startDate.setDate(startDate.getDate() + 1);
     const hours = { startHour: settings.cupMatchDayStartHour, endHour: settings.cupMatchDayEndHour };
-    // Supercups are a single match on season day `supercupDay` (day 1 = the
-    // first league round). Continental knockouts run one round per day from
-    // the day of league round `continentalCupStartRound`.
-    const supercupStartDay = addDays(startDate, settings.supercupDay - 1);
+    // Continental knockouts run one round per day from the day of league
+    // round `continentalCupStartRound`. The two supercups are placed after
+    // every other cup exists (see below).
     const continentalStartDay = addDays(startDate, settings.continentalCupStartRound - 1);
 
     for (const league of ligas) {
@@ -674,13 +674,8 @@ async function closeGlobalSeason() {
       if (continued && championTeamId) {
         let opponent = cupChampionId && cupChampionId !== championTeamId ? cupChampionId : (standings[1]?.team.id || null);
         if (opponent && opponent !== championTeamId) {
-          const supercup = await buildKnockoutLeague(tx, {
-            name: `Supercupa Națională — ${continued.league.name}`, type: "SUPERCUPA_NATIONALA",
-            flag: continued.league.flag || null,
-            seasonId: nextSeason.id, seasonNumber: nextSeason.number, parentLeagueId: continued.league.id,
-            teamIds: [championTeamId, opponent], startDate: supercupStartDay, hours, daysBetweenRounds: 1,
-          });
-          if (supercup) nationalSupercups.push({ id: supercup.id, name: supercup.name });
+          // Scheduled below, once every other cup of the new season exists.
+          pendingNationalSupercups.push({ league: continued.league, teamIds: [championTeamId, opponent] });
         }
       }
     }
@@ -715,11 +710,34 @@ async function closeGlobalSeason() {
     });
     const clWinner = closingContinental.find(l => l.type === "CUPA_CAMPIONILOR")?.winnerTeamId || null;
     const icWinner = closingContinental.find(l => l.type === "CUPA_INTERNATIONALA")?.winnerTeamId || null;
-    if (clWinner && icWinner && clWinner !== icWinner) {
+    const hasIntlSupercup = !!(clWinner && icWinner && clWinner !== icWinner);
+
+    // Supercup days: the National one on day D, the International one on
+    // D + 1, and neither day may share the calendar with another cup
+    // (Cupa Națională, Cupa Campionilor, Cupa Internațională) — only league
+    // rounds may run alongside. D starts at `supercupDay` and moves later
+    // until both days are free of other cup matches.
+    const busyCupDays = await cupMatchDayIndexes(tx, nextSeason.id, startDate);
+    let supercupDayIndex = Math.max(0, settings.supercupDay - 1);
+    while (busyCupDays.has(supercupDayIndex) || (hasIntlSupercup && busyCupDays.has(supercupDayIndex + 1))) supercupDayIndex++;
+    const nationalSupercupDay = addDays(startDate, supercupDayIndex);
+    const internationalSupercupDay = addDays(startDate, supercupDayIndex + 1);
+
+    for (const p of pendingNationalSupercups) {
+      const supercup = await buildKnockoutLeague(tx, {
+        name: `Supercupa Națională — ${p.league.name}`, type: "SUPERCUPA_NATIONALA",
+        flag: p.league.flag || null,
+        seasonId: nextSeason.id, seasonNumber: nextSeason.number, parentLeagueId: p.league.id,
+        teamIds: p.teamIds, startDate: nationalSupercupDay, hours, daysBetweenRounds: 1,
+      });
+      if (supercup) nationalSupercups.push({ id: supercup.id, name: supercup.name });
+    }
+
+    if (hasIntlSupercup) {
       const intlSupercup = await buildKnockoutLeague(tx, {
         name: `Supercupa Internațională — Sezonul ${nextSeason.number}`, type: "SUPERCUPA_INTERNATIONALA", flag: "INT",
         seasonId: nextSeason.id, seasonNumber: nextSeason.number, teamIds: [clWinner, icWinner],
-        startDate: supercupStartDay, hours, daysBetweenRounds: 1,
+        startDate: internationalSupercupDay, hours, daysBetweenRounds: 1,
       });
       if (intlSupercup) cupsCreated.internationalSupercup = { id: intlSupercup.id, name: intlSupercup.name };
     }
@@ -931,6 +949,20 @@ async function awardLeagueTopScorerTrophy(tx, league) {
     },
   });
   await tx.trophyPlayer.create({ data: { trophyId: trophy.id, userId: top.user.id } });
+}
+
+/**
+ * Season-day indexes (0 = `startDate`) that already host a non-league cup
+ * match — Cupa Națională or a continental cup — in the given season.
+ */
+async function cupMatchDayIndexes(tx, seasonId, startDate) {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const rows = await tx.match.findMany({
+    where: { league: { seasonId, type: { in: ["CUPA_INTERNA", "CUPA_CAMPIONILOR", "CUPA_INTERNATIONALA"] } } },
+    select: { scheduledAt: true },
+  });
+  const start = new Date(startDate).getTime();
+  return new Set(rows.map(r => Math.floor((new Date(r.scheduledAt).getTime() - start) / DAY_MS)));
 }
 
 /** Season-close budget prizes for the global top-3 team influence board. */
