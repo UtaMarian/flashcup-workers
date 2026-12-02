@@ -116,6 +116,32 @@ async function systemStatus(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// GET /api/admin/fixtures?from=ISO&to=ISO — every match in every competition
+// kicking off in [from, to) (max 62 days), for the admin fixtures calendar.
+const TEAM_BRIEF = { select: { id: true, name: true, colorHex: true, colorHex2: true, logoUrl: true } };
+async function getFixtures(req, res, next) {
+  try {
+    const from = new Date(req.query.from);
+    const to = new Date(req.query.to);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || to <= from) {
+      return res.status(400).json({ error: "Interval invalid (from / to)." });
+    }
+    if (to - from > 62 * 24 * 60 * 60 * 1000) return res.status(400).json({ error: "Intervalul poate avea maximum 62 de zile." });
+    const matches = await prisma.match.findMany({
+      where: { scheduledAt: { gte: from, lt: to } },
+      select: {
+        id: true, scheduledAt: true, status: true, homeGoals: true, awayGoals: true, penaltyScore: true,
+        round: true, bracketRound: true,
+        homeTeam: TEAM_BRIEF, awayTeam: TEAM_BRIEF,
+        league: { select: { id: true, name: true, type: true, flag: true, seasonNumber: true } },
+      },
+      orderBy: { scheduledAt: "asc" },
+    });
+    res.json({ matches });
+  } catch (err) { next(err); }
+}
+
 module.exports = {
+  getFixtures,
   systemStatus,
   testEmail, getSettings, patchSettings, getStats };
