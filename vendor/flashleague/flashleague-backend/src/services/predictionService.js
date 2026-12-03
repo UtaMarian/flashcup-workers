@@ -1,5 +1,5 @@
 const prisma = require("../config/db");
-const { truncateToDay, payoutForStake } = require("../utils/predictions");
+const { truncateToDay, payoutForStake, lockedOdds } = require("../utils/predictions");
 const { bumpMissions } = require("./missionsService");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -84,11 +84,14 @@ async function settlePredictionsForMatch({ id: matchId, leagueId, leagueType, sc
   await prisma.$transaction(
     predictions.map(p => {
       const won = p.choice === actual;
-      // A SUPERBET grant applied to this prediction multiplies the WON payout.
-      const payout = won ? payoutForStake(p.stake, p.odds) * (p.superMultiplier || 1) : null;
+      // Fixed pricing: x2 for a normal pick, x superMultiplier (x10) in total
+      // for a SUPERBET. Re-derived here rather than trusting the stored odds,
+      // so a pick priced by an older build is still paid at the fixed rate.
+      const odds = lockedOdds(p.superMultiplier);
+      const payout = won ? payoutForStake(p.stake, odds) * (p.superMultiplier || 1) : null;
       return prisma.prediction.update({
         where: { id: p.id },
-        data: { outcome: won ? "WON" : "LOST", payout, settledAt: new Date() },
+        data: { outcome: won ? "WON" : "LOST", payout, odds, settledAt: new Date() },
       });
     })
   );
