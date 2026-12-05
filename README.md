@@ -1,3 +1,7 @@
+> **⚠ Retras.** Job-urile de fundal rulează acum din repo-ul backend (`flashcup-backend`, `src/jobs/` + `npm run worker`), din aceeași imagine ca API-ul — fără copia vendorizată de aici, care rămânea în urmă față de backend. Vezi `render.yaml` din backend pentru serviciul `flashcup-workers`.
+>
+> **Oprește serviciul vechi înainte să pornești worker-ul nou:** codul de aici nu folosește lease-urile `JobLock` și ar rula fiecare job de două ori.
+
 # Flash Cup — Workers
 
 Background cron jobs for [Flash Cup](https://github.com/UtaMarian/flashleague).
