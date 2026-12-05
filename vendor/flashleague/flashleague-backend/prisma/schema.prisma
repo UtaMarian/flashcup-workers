@@ -584,12 +584,17 @@ model Prediction {
   superMultiplier Int?
   settledAt   DateTime?
   collectedAt DateTime? // set once the user claims the payout
+  // "Collect your winnings" notifications (predictionNotifyService): the first
+  // one, and the single 24h reminder if the payout is still unclaimed.
+  collectNotifiedAt DateTime?
+  collectRemindedAt DateTime?
 
   createdAt DateTime @default(now())
 
   @@unique([userId, matchId])
   @@index([userId])
   @@index([matchId])
+  @@index([outcome, collectedAt])
 }
 
 // A claimable +1 token from predictions, one row per milestone reached in a
@@ -613,9 +618,12 @@ model PredictionReward {
 
   eligibleAt  DateTime  @default(now())
   collectedAt DateTime? // set once the user claims the token
+  collectNotifiedAt DateTime? // see Prediction.collectNotifiedAt
+  collectRemindedAt DateTime?
 
   @@unique([userId, leagueId, day, milestone])
   @@index([userId])
+  @@index([collectedAt])
 }
 
 model MatchEvent {

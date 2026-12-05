@@ -32,6 +32,7 @@ const liveMatchService = require(path.join(BACKEND_SRC, "services/liveMatchServi
 const eventsService = require(path.join(BACKEND_SRC, "services/eventsService"));
 const managerPollService = require(path.join(BACKEND_SRC, "services/managerPollService"));
 const pushService = require(path.join(BACKEND_SRC, "services/pushService"));
+const predictionNotifyService = require(path.join(BACKEND_SRC, "services/predictionNotifyService"));
 const dailyBonus = require(path.join(BACKEND_SRC, "utils/dailyBonus"));
 
 module.exports = {
@@ -43,5 +44,6 @@ module.exports = {
   eventsService,
   managerPollService,
   pushService,
+  predictionNotifyService,
   dailyBonus,
 };

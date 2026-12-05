@@ -8,6 +8,7 @@ const { startEnergyRegenJob } = require("./jobs/energyJob");
 const { startManagerPollJob } = require("./jobs/managerPollJob");
 const { startEventsJob } = require("./jobs/eventsJob");
 const { startPushRemindersJob } = require("./jobs/pushRemindersJob");
+const { startPredictionRemindersJob } = require("./jobs/predictionRemindersJob");
 
 // Background-jobs process for Flash Cup, separate from the HTTP API (which
 // lives in the flashcup-backend repo and runs no cron of its own).
@@ -21,6 +22,7 @@ startEnergyRegenJob();
 startManagerPollJob();
 startEventsJob();
 startPushRemindersJob();
+startPredictionRemindersJob();
 
 // dailyBonusJob is intentionally NOT started — the daily gift is claimed
 // manually from the in-app shop. The file is kept (see src/jobs/dailyBonusJob.js)
