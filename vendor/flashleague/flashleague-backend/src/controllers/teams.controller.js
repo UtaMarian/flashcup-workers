@@ -245,7 +245,7 @@ async function getTeamProfile(req, res, next) {
         players: {
           select: {
             id: true, firstName: true, lastName: true, position: true, nationality: true,
-            level: true, totalGoals: true, totalAssists: true, totalMatches: true, status: true, role: true, lastLoginAt: true,
+            level: true, totalGoals: true, totalAssists: true, totalMatches: true, status: true, role: true, lastLoginAt: true, isBot: true,
           },
         },
       },

@@ -44,6 +44,8 @@ async function listUsers(req, res, next) {
 
     const where = {
       AND: [
+        // Bots have their own admin tab (Admin → Boți) — never listed here.
+        { isBot: false },
         role ? { role } : {},
         status ? { status } : {},
         teamId ? (teamId === "none" ? { teamId: null } : { teamId }) : {},

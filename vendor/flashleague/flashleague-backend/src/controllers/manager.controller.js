@@ -278,6 +278,7 @@ async function listFreeAgents(req, res, next) {
       prisma.user.findMany({
         where: {
           teamId: null,
+          isBot: false,
           role: { in: ["PLAYER", "MANAGER"] },
           status: "ACTIVE",
           level: { gte: 5 },

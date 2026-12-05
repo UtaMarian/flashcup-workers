@@ -158,7 +158,8 @@ async function leagueSeasonTopScorers(leagueId, limit = 40, client = prisma) {
   const teamIds = league.teams.map(t => t.id);
   if (teamIds.length === 0) return { league, scorers: [] };
 
-  const roster = await client.user.findMany({ where: { teamId: { in: teamIds } }, select: { id: true } });
+  // Real players only — bots never rank on the board nor win the Golden Boot.
+  const roster = await client.user.findMany({ where: { teamId: { in: teamIds }, isBot: false }, select: { id: true } });
   const rosterIds = roster.map(u => u.id);
   if (rosterIds.length === 0) return { league, scorers: [] };
 
@@ -183,7 +184,7 @@ async function leagueSeasonTopScorers(leagueId, limit = 40, client = prisma) {
 
   const users = await client.user.findMany({
     where: { id: { in: ranked.map(r => r.userId) } },
-    select: { id: true, firstName: true, lastName: true, nationality: true, level: true, teamId: true },
+    select: { id: true, firstName: true, lastName: true, nationality: true, level: true, teamId: true, isBot: true },
   });
   const userById = Object.fromEntries(users.map(u => [u.id, u]));
   const teams = await client.team.findMany({
@@ -385,12 +386,12 @@ async function buildTopScorers(tx, leagueIds, take = 10) {
 
   const goalEvents = await tx.matchEvent.groupBy({
     by: ["scorerId"],
-    where: { type: "GOAL", match: { leagueId: { in: leagueIds } }, scorerId: { not: null } },
+    where: { type: "GOAL", match: { leagueId: { in: leagueIds } }, scorerId: { not: null }, scorer: { isBot: false } },
     _count: { scorerId: true },
   });
   const assistEvents = await tx.matchEvent.groupBy({
     by: ["assistId"],
-    where: { type: "GOAL", match: { leagueId: { in: leagueIds } }, assistId: { not: null } },
+    where: { type: "GOAL", match: { leagueId: { in: leagueIds } }, assistId: { not: null }, assistBy: { isBot: false } },
     _count: { assistId: true },
   });
   const assistsByPlayer = Object.fromEntries(assistEvents.map(a => [a.assistId, a._count.assistId]));
@@ -459,7 +460,8 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
 
     if (teamPrize > 0) await tx.team.update({ where: { id: teamId }, data: { budget: { increment: teamPrize } } });
 
-    const roster = await tx.user.findMany({ where: { teamId, status: "ACTIVE" } });
+    // Prize money goes to real players only.
+    const roster = await tx.user.findMany({ where: { teamId, status: "ACTIVE", isBot: false } });
     let playerCash = leaguePlayerCash(pos, totalTeams, settings);
     if (pos === 1) playerCash += settings.leagueWinnerPlayerBonus;
     for (const p of roster) {
@@ -474,7 +476,7 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
     const trophy = await tx.trophy.create({
       data: { seasonNumber, competitionType: "LIGA", competitionName: league.name, countryCode: league.flag || null, teamId: championTeamId },
     });
-    const roster = await tx.user.findMany({ where: { teamId: championTeamId, status: "ACTIVE" } });
+    const roster = await tx.user.findMany({ where: { teamId: championTeamId, status: "ACTIVE", isBot: false } });
     for (const p of roster) await tx.trophyPlayer.create({ data: { trophyId: trophy.id, userId: p.id } });
     await tx.post.create({
       data: {
@@ -836,7 +838,7 @@ async function awardCupTrophyAtFinal(league) {
         for (const teamId of tier.teamIds) {
           if (tier.team > 0) await tx.team.update({ where: { id: teamId }, data: { budget: { increment: tier.team } } });
           if (tier.player > 0) {
-            const roster = await tx.user.findMany({ where: { teamId, status: "ACTIVE" }, select: { id: true, isBot: true } });
+            const roster = await tx.user.findMany({ where: { teamId, status: "ACTIVE", isBot: false }, select: { id: true, isBot: true } });
             for (const p of roster) await tx.user.update({ where: { id: p.id }, data: { cash: { increment: tier.player } } });
             const realPlayers = roster.filter(p => !p.isBot).length;
             if (realPlayers) trackEconomy("CUP_PRIZE", { cash: tier.player * realPlayers });
@@ -848,7 +850,7 @@ async function awardCupTrophyAtFinal(league) {
       const trophy = await tx.trophy.create({
         data: { seasonNumber, competitionType: league.type, competitionName: league.name, countryCode: league.flag || null, teamId: cupResults.champion },
       });
-      const champRoster = await tx.user.findMany({ where: { teamId: cupResults.champion, status: "ACTIVE" }, select: { id: true } });
+      const champRoster = await tx.user.findMany({ where: { teamId: cupResults.champion, status: "ACTIVE", isBot: false }, select: { id: true } });
       for (const p of champRoster) await tx.trophyPlayer.create({ data: { trophyId: trophy.id, userId: p.id } });
       await tx.post.create({
         data: { teamId: cupResults.champion, type: "TROPHY", trophyId: trophy.id, text: `${winnerTeam.name} a câștigat ${league.name}! 🏆` },

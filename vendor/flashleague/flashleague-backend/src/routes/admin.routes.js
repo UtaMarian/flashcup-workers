@@ -1,5 +1,6 @@
 const express = require("express");
 const { getSettings, patchSettings, getStats, testEmail, systemStatus, getFixtures } = require("../controllers/admin.controller");
+const bots = require("../controllers/bots.controller");
 const { authenticate } = require("../middleware/auth");
 const { requireRole } = require("../middleware/role");
 
@@ -11,5 +12,12 @@ router.get("/stats", authenticate, requireRole("ADMIN"), getStats);
 router.get("/system-status", authenticate, requireRole("ADMIN"), systemStatus);
 router.get("/fixtures", authenticate, requireRole("ADMIN"), getFixtures);
 router.post("/email-test", authenticate, requireRole("ADMIN"), testEmail);
+
+// Squad-filler bots (Admin → Boți).
+router.get("/bots", authenticate, requireRole("ADMIN"), bots.listBots);
+router.post("/bots", authenticate, requireRole("ADMIN"), bots.createBots);
+router.post("/bots/fill-teams", authenticate, requireRole("ADMIN"), bots.fillTeams);
+router.delete("/bots/unassigned", authenticate, requireRole("ADMIN"), bots.deleteUnassigned);
+router.patch("/bots/:id/team", authenticate, requireRole("ADMIN"), bots.assignTeam);
 
 module.exports = router;

@@ -438,7 +438,8 @@ async function getPlayerProfile(req, res, next) {
       where: { id: req.params.id },
       include: { team: { include: { league: true } } },
     });
-    if (!user) return res.status(404).json({ error: "Jucătorul nu există." });
+    // Squad-filler bots have no public profile.
+    if (!user || user.isBot) return res.status(404).json({ error: "Jucătorul nu există." });
 
     const TEAM_SUMMARY = { select: { id: true, name: true, colorHex: true, logoUrl: true } };
 

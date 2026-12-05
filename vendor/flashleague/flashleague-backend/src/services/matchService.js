@@ -163,7 +163,8 @@ async function persistFinalResult(match, kick, fromStatus) {
     for (const p of participants) {
       const goals = goalEvents.filter(e => e.scorerId === p.id).length;
       const assists = goalEvents.filter(e => e.assistId === p.id).length;
-      const xpGain = Math.round((APPEARANCE_XP + goals * GOAL_XP + assists * ASSIST_XP) * matchXpMult);
+      // Bots stay level 1 forever — they still count goals/assists/matches, but never gain XP.
+      const xpGain = p.isBot ? 0 : Math.round((APPEARANCE_XP + goals * GOAL_XP + assists * ASSIST_XP) * matchXpMult);
 
       // Relative update against the row's *current* values — the squad was
       // read at kickoff, and the player may have trained / been regenerated
