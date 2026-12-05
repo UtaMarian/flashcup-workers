@@ -44,7 +44,7 @@ async function sendKickoffReminders() {
     const out = await sendToUsers(players.map((p) => p.id), {
       title: `${m.homeTeam.name} – ${m.awayTeam.name}`,
       body: `Meciul începe în ${minutes} ${minutes === 1 ? "minut" : "minute"}. Intră pe stadion și susține-ți echipa!`,
-      url: `/meciuri/${m.id}`,
+      url: `/matches/${m.id}`,
       tag: `kickoff-${m.id}`,
     }, { ttl: 15 * 60 });
     sent += out.sent;
