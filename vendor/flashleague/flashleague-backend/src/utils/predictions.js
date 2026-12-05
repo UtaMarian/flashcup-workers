@@ -1,6 +1,12 @@
-/** Flat cash stake per prediction, scaled by level. Kept in sync with frontend/src/ui.jsx. */
-function betAmountForLevel(level) {
-  return Math.max(1, level) * 10;
+// Defaults match the GameSettings schema defaults; admins can change both
+// from Admin -> Setări -> "Economie pe nivel".
+const STAKE_DEFAULTS = { betStakeBase: 0, betStakePerLevel: 10 };
+
+/** Flat cash stake per prediction, scaled by level (GameSettings betStake*). */
+function betAmountForLevel(level, settings = STAKE_DEFAULTS) {
+  const base = settings.betStakeBase ?? STAKE_DEFAULTS.betStakeBase;
+  const per = settings.betStakePerLevel ?? STAKE_DEFAULTS.betStakePerLevel;
+  return Math.max(1, base + Math.max(1, level || 0) * per);
 }
 
 // Every 1 / X / 2 pick pays the same fixed price, whoever is favourite.

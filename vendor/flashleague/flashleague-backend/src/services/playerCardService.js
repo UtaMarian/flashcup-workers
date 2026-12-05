@@ -2,8 +2,8 @@
 // identity is the back of the club shirt (club colours + shirtName + number).
 //
 //   OVR    — 40..99 from the six trained attributes (each up to 1000).
-//   Frame  — BRONZE < 25 ≤ SILVER < 50 ≤ GOLD < 100 ≤ LEGEND (by level,
-//            same milestones as the prestige badges).
+//   Frame  — by level: BRONZE 1 · SILVER 25 · GOLD 50 · PLATINUM 75 · RUBY 100
+//            · SAPPHIRE 115 · DIAMOND 125 · ELITE 140 · LEGEND 150 (FRAME_TIERS).
 //   Rating — 6.0..10.0 per match (MatchPlayerRating, stored ×10), written
 //            once at the final whistle by computeMatchRatings().
 const prisma = require("../config/db");
@@ -19,11 +19,21 @@ function ovrOf(u) {
   return Math.max(40, Math.min(99, Math.round(40 + (avg / ATTR_MAX) * 59)));
 }
 
+/** Card frame by level, highest first. MAX_LEVEL is 150 (utils/xp.js). */
+const FRAME_TIERS = [
+  [150, "LEGEND"],
+  [140, "ELITE"],
+  [125, "DIAMOND"],
+  [115, "SAPPHIRE"],
+  [100, "RUBY"],
+  [75, "PLATINUM"],
+  [50, "GOLD"],
+  [25, "SILVER"],
+  [1, "BRONZE"],
+];
+
 function frameOf(level) {
-  if (level >= 100) return "LEGEND";
-  if (level >= 50) return "GOLD";
-  if (level >= 25) return "SILVER";
-  return "BRONZE";
+  return (FRAME_TIERS.find(([min]) => level >= min) || FRAME_TIERS[FRAME_TIERS.length - 1])[1];
 }
 
 /** Highest-tier specialisation the player picked (or null). */

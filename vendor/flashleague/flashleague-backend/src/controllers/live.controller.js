@@ -4,6 +4,7 @@ const { trackFeature } = require("../services/analyticsService");
 const {
   liveView, liveMinute, segmentOf, MAX_CHANTS_PER_MATCH, CHANT_ENERGY_COST, CHANT_SEGMENTS,
 } = require("../services/liveMatchService");
+const liveStreamHub = require("../services/liveStreamHub");
 
 const CHAT_MAX_LEN = 200;
 const CHAT_COOLDOWN_MS = 2000;
@@ -42,36 +43,49 @@ async function chatSince(matchId, after) {
   return rows.reverse().map(m => ({ id: m.id, text: m.text, teamId: m.teamId, createdAt: m.createdAt, user: m.user }));
 }
 
+liveStreamHub.configure({ MATCH_SELECT, chatOpen, chatSince });
+
+/** Full per-viewer live payload: the shared broadcast state + chat + "me". */
+async function liveSnapshot(match, user, chatAfter) {
+  const now = Date.now();
+  const side = sideOf(user, match);
+  const body = {
+    ...(await liveStreamHub.sharedState(match, now)),
+    chat: await chatSince(match.id, chatAfter),
+    me: { side, chantsUsed: 0, chantsLeft: 0, chantEnergyCost: CHANT_ENERGY_COST, maxChants: MAX_CHANTS_PER_MATCH },
+  };
+  if (match.status === "LIVE" && match.liveStateJson) {
+    const used = side ? await prisma.matchChant.count({ where: { matchId: match.id, userId: user.id } }) : 0;
+    body.me.chantsUsed = used;
+    body.me.chantsLeft = side ? Math.max(0, MAX_CHANTS_PER_MATCH - used) : 0;
+  }
+  return body;
+}
+
 // GET /api/matches/:id/live?chatAfter=<ISO>
-// Polled every few seconds by the stadium while a match is live (or about to be).
+// One-shot read of the live state. The stadium uses the SSE stream below and
+// falls back to polling this when streaming isn't available.
 async function getLive(req, res, next) {
   try {
     const match = await prisma.match.findUnique({ where: { id: req.params.id }, select: MATCH_SELECT });
     if (!match) return res.status(404).json({ error: "Meciul nu există." });
-
-    const now = Date.now();
-    const side = sideOf(req.user, match);
-    const body = {
-      status: match.status,
-      serverNow: new Date(now).toISOString(),
-      scheduledAt: match.scheduledAt,
-      liveStartedAt: match.liveStartedAt,
-      liveEndsAt: match.liveEndsAt,
-      chatOpen: chatOpen(match, now),
-      chat: await chatSince(match.id, req.query.chatAfter),
-      me: { side, chantsUsed: 0, chantsLeft: 0, chantEnergyCost: CHANT_ENERGY_COST, maxChants: MAX_CHANTS_PER_MATCH },
-    };
-
-    if (match.status === "LIVE" && match.liveStateJson) {
-      Object.assign(body, await liveView(match, now));
-      const used = side ? await prisma.matchChant.count({ where: { matchId: match.id, userId: req.user.id } }) : 0;
-      body.me.chantsUsed = used;
-      body.me.chantsLeft = side ? Math.max(0, MAX_CHANTS_PER_MATCH - used) : 0;
-    } else if (match.status === "PLAYED") {
-      body.score = { home: match.homeGoals, away: match.awayGoals };
-    }
-    res.json(body);
+    res.json(await liveSnapshot(match, req.user, req.query.chatAfter));
   } catch (err) {
+    next(err);
+  }
+}
+
+// GET /api/matches/:id/live/stream — Server-Sent Events (see services/liveStreamHub.js).
+// Starts with a "snapshot" event (same body as GET /live), then pushes
+// "state" / "chat" events as the match unfolds and "end" when it's over.
+async function streamLive(req, res, next) {
+  try {
+    const match = await prisma.match.findUnique({ where: { id: req.params.id }, select: MATCH_SELECT });
+    if (!match) return res.status(404).json({ error: "Meciul nu există." });
+    const snapshot = await liveSnapshot(match, req.user, null);
+    liveStreamHub.subscribe(req, res, { matchId: match.id, user: req.user, snapshot });
+  } catch (err) {
+    if (res.headersSent) { res.end(); return; }
     next(err);
   }
 }
@@ -112,6 +126,7 @@ async function chant(req, res, next) {
     }
 
     trackFeature("CHANT");
+    liveStreamHub.poke(match.id);
     const { crowd } = await liveView(match);
     res.status(201).json({ ok: true, segment, chantsLeft: MAX_CHANTS_PER_MATCH - used - 1, crowd });
   } catch (err) {
@@ -144,10 +159,11 @@ async function sendChat(req, res, next) {
       include: { user: { select: AUTHOR_SELECT } },
     });
     trackFeature("MATCH_CHAT");
+    liveStreamHub.poke(match.id);
     res.status(201).json({ message: { id: msg.id, text: msg.text, teamId: msg.teamId, createdAt: msg.createdAt, user: msg.user } });
   } catch (err) {
     next(err);
   }
 }
 
-module.exports = { getLive, chant, sendChat };
+module.exports = { getLive, streamLive, chant, sendChat };

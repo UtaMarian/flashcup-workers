@@ -220,6 +220,9 @@ model User {
 
   shopOrders ShopOrder[]
 
+  // Web Push endpoints this user enabled notifications on (one per browser/device).
+  pushSubscriptions PushSubscription[]
+
   // Game-wide announcements this (admin) user posted — see model Announcement.
   announcementsAuthored Announcement[] @relation("AnnouncementAuthor")
 
@@ -469,6 +472,8 @@ model Match {
   liveStartedAt DateTime?
   liveEndsAt    DateTime?
   liveStateJson String?
+  // Set once the "your match starts soon" push has gone out (jobs/pushRemindersJob).
+  kickoffReminderSentAt DateTime?
   chants        MatchChant[]
   chatMessages  MatchChatMessage[]
 
@@ -565,9 +570,10 @@ model Prediction {
 
   choice      String // "1" | "X" | "2"
   stake       Int
-  // Decimal odds locked in when the pick was placed (or last changed) —
-  // payout = stake x odds. Null on predictions from before odds existed,
-  // which pay the old flat x2.
+  // Decimal odds on the prediction — payout = stake x odds x (superMultiplier || 1).
+  // Fixed since 2026-12: 2 for every pick, 1 for a SUPERBET (so it pays x10
+  // in total). Settled predictions from before keep the per-match price they
+  // were placed at; null on the oldest ones, which paid the flat x2.
   odds        Float?
   outcome     String    @default("PENDING")
   payout      Int? // cash amount collectible once outcome = WON
@@ -946,6 +952,15 @@ model GameSettings {
   // Real-time length of a match's live broadcast window. 0 = matches resolve
   // instantly at kickoff (the pre-live behaviour).
   liveMatchMinutes Int @default(15)
+
+  // Level-scaled economy (see utils/dailyBonus.js and utils/predictions.js).
+  // Daily gift cash = dailyGiftBaseCash + level * dailyGiftCashPerLevel
+  // (before the login-streak bonus). Prediction stake =
+  // betStakeBase + max(1, level) * betStakePerLevel.
+  dailyGiftBaseCash     Int @default(20)
+  dailyGiftCashPerLevel Int @default(5)
+  betStakeBase          Int @default(0)
+  betStakePerLevel      Int @default(10)
 
   updatedAt DateTime @updatedAt
 }
@@ -1345,7 +1360,7 @@ model DirectMessage {
 // One invite that paid (or will pay) off. Created PENDING when a new account
 // signs up through someone's invite link; flips to COMPLETED once that account
 // verifies its email (social accounts are verified at creation, so they
-// complete immediately), at which point the referrer is granted `rewardTokens`.
+// complete immediately), at which point the referrer is granted `rewardTokens` + `rewardCash`.
 // `referredId` is unique — an account can only ever be referred once.
 model Referral {
   id           String    @id @default(cuid())
@@ -1355,6 +1370,7 @@ model Referral {
   referred     User      @relation("ReferralReferred", fields: [referredId], references: [id])
   status       String    @default("PENDING") // PENDING | COMPLETED
   rewardTokens Int       @default(25)
+  rewardCash   Int       @default(25000)
   createdAt    DateTime  @default(now())
   completedAt  DateTime?
 
@@ -1448,4 +1464,32 @@ model MatchPlayerRating {
 
   @@unique([matchId, userId])
   @@index([userId, createdAt])
+}
+
+// Lease that keeps a background job to one runner at a time — across worker
+// instances (an overlapping deploy, an accidental second replica) and across
+// ticks of the same process (a tick still running when cron fires again).
+// A plain row rather than pg_advisory_lock: session-level advisory locks don't
+// survive Neon's transaction-mode pooler. See src/jobs/jobLock.js.
+model JobLock {
+  name        String   @id
+  holder      String
+  lockedUntil DateTime
+  updatedAt   DateTime @default(now()) @updatedAt
+}
+
+// A browser's Web Push subscription (PushManager.subscribe()). `endpoint` is
+// unique per browser profile; a 404/410 from the push service deletes the row.
+model PushSubscription {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint   String    @unique
+  p256dh     String
+  auth       String
+  userAgent  String?
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  @@index([userId])
 }

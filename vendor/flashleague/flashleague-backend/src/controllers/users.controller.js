@@ -17,6 +17,19 @@ function publicUser(user) {
 // `position` accepts either an exact code (e.g. "ST") or a group key
 // (GK|DEF|MID|FWD). Paginated: returns { users, total } for the current
 // filter; the client appends pages via `offset`.
+// Columns the admin users table can sort by (?sort=<key>&dir=asc|desc).
+// Anything else falls back to newest registrations first.
+const USER_SORT_FIELDS = ["registeredAt", "lastLoginAt", "level", "cash", "tokens", "firstName"];
+function userOrderBy(sort, dir) {
+  const field = USER_SORT_FIELDS.includes(sort) ? sort : "registeredAt";
+  const direction = dir === "asc" ? "asc" : "desc";
+  // Nulls (never logged in) go last either way; ties broken by id for stable paging.
+  const primary = field === "lastLoginAt"
+    ? { lastLoginAt: { sort: direction, nulls: "last" } }
+    : { [field]: direction };
+  return [primary, { id: "asc" }];
+}
+
 async function listUsers(req, res, next) {
   try {
     const { search, role, status, teamId, position, minLevel } = req.query;
@@ -52,7 +65,7 @@ async function listUsers(req, res, next) {
       prisma.user.findMany({
         where,
         include: { team: true },
-        orderBy: { registeredAt: "desc" },
+        orderBy: userOrderBy(req.query.sort, req.query.dir),
         take: limit,
         skip: offset,
       }),

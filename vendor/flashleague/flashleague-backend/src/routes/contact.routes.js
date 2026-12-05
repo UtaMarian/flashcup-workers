@@ -2,13 +2,14 @@ const express = require("express");
 const { createMessage, listMessages, updateMessage, replyToMessage } = require("../controllers/contact.controller");
 const { authenticate } = require("../middleware/auth");
 const { requireRole } = require("../middleware/role");
+const { contactLimiter } = require("../middleware/rateLimit");
 
 const router = express.Router();
 
 router.use(authenticate);
 
 // Player-facing
-router.post("/", createMessage);
+router.post("/", contactLimiter, createMessage);
 
 // Admin — "Formulare" panel
 router.get("/", requireRole("ADMIN"), listMessages);

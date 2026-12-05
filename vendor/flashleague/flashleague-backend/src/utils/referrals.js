@@ -1,8 +1,9 @@
 const prisma = require("../config/db");
 const { trackEconomy } = require("../services/analyticsService");
 
-// Tokens the referrer receives once the invited account verifies its email.
+// Reward the referrer receives once the invited account verifies its email.
 const REWARD_TOKENS = 25;
+const REWARD_CASH = 25000;
 
 // Unambiguous alphabet (no I/O/0/1) — codes appear in shareable links.
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -43,7 +44,7 @@ async function recordReferral(referredId, ref) {
     const existing = await prisma.referral.findUnique({ where: { referredId } });
     if (existing) return;
     await prisma.referral.create({
-      data: { referrerId, referredId, rewardTokens: REWARD_TOKENS },
+      data: { referrerId, referredId, rewardTokens: REWARD_TOKENS, rewardCash: REWARD_CASH },
     });
   } catch (err) {
     console.error("[referrals] recordReferral failed:", err.message);
@@ -52,7 +53,7 @@ async function recordReferral(referredId, ref) {
 
 /**
  * Called when `referredId`'s email becomes verified. Idempotent: only a PENDING
- * referral row is acted on, and only once — the referrer is granted the tokens.
+ * referral row is acted on, and only once — the referrer is granted the tokens and cash.
  */
 async function completeReferral(referredId) {
   try {
@@ -65,10 +66,10 @@ async function completeReferral(referredId) {
       }),
       prisma.user.update({
         where: { id: row.referrerId },
-        data: { tokens: { increment: row.rewardTokens } },
+        data: { tokens: { increment: row.rewardTokens }, cash: { increment: row.rewardCash } },
       }),
     ]);
-    trackEconomy("REFERRAL", { tokens: row.rewardTokens });
+    trackEconomy("REFERRAL", { tokens: row.rewardTokens, cash: row.rewardCash });
   } catch (err) {
     console.error("[referrals] completeReferral failed:", err.message);
   }
@@ -96,6 +97,7 @@ async function ensureReferralCode(userId) {
 
 module.exports = {
   REWARD_TOKENS,
+  REWARD_CASH,
   recordReferral,
   completeReferral,
   ensureReferralCode,

@@ -24,9 +24,12 @@ const chatRoutes = require("./routes/chat.routes");
 const referralRoutes = require("./routes/referrals.routes");
 const announcementsRoutes = require("./routes/announcements.routes");
 const missionsRoutes = require("./routes/missions.routes");
+const pushRoutes = require("./routes/push.routes");
 const { handleStripeWebhook } = require("./controllers/stripeWebhook.controller");
 
 const { notFoundHandler, errorHandler } = require("./middleware/errorHandler");
+const { writeLimiter } = require("./middleware/rateLimit");
+const logger = require("./config/logger");
 
 const app = express();
 
@@ -46,18 +49,31 @@ app.use(compression());
 
 // Frontend now lives on a different origin (flashcup.live) than the API
 // (api.flashcup.live), so this is real cross-origin traffic, not same-site.
-// CORS_ORIGINS is a comma-separated allowlist; unset -> allow any origin
-// (keeps local dev/Docker-compose frictionless, where frontend/API were
-// same-origin behind one nginx proxy).
-const corsOrigins = (process.env.CORS_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean);
-app.use(cors(corsOrigins.length ? { origin: corsOrigins } : undefined));
+// CORS_ORIGINS is a comma-separated allowlist. When it's unset:
+//   - in production, no cross-origin access at all — only same-origin
+//     callers work (e.g. Docker-compose, where nginx proxies /api);
+//   - in development, any origin (frictionless local setup).
+const corsOrigins = (process.env.CORS_ORIGINS || "").split(",").map(s => s.trim().replace(/\/+$/, "")).filter(Boolean);
+const isProduction = process.env.NODE_ENV === "production";
+if (corsOrigins.length) {
+  app.use(cors({ origin: corsOrigins }));
+} else if (isProduction) {
+  logger.warn("CORS_ORIGINS nu este setat — în producție API-ul acceptă doar cereri de pe aceeași origine.");
+  app.use(cors({ origin: false }));
+} else {
+  app.use(cors());
+}
 
 // Stripe webhook — MUST be mounted with the raw body (needed for signature
 // verification) and BEFORE express.json() below, or Stripe's signature check
 // fails against an already-parsed/re-serialized body.
 app.post("/api/stripe/webhook", express.raw({ type: "application/json" }), handleStripeWebhook);
 
-app.use(express.json());
+app.use(express.json({ limit: "100kb" }));
+
+// Per-account cap on every write (see middleware/rateLimit.js); spam-prone
+// routes (chat, posts, comments, contact) add their own tighter limits.
+app.use("/api", writeLimiter);
 
 app.get("/api/health", (req, res) => res.json({ status: "ok", app: "Flash Cup API" }));
 
@@ -82,6 +98,7 @@ app.use("/api/chat", chatRoutes);
 app.use("/api/referrals", referralRoutes);
 app.use("/api/announcements", announcementsRoutes);
 app.use("/api/missions", missionsRoutes);
+app.use("/api/push", pushRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

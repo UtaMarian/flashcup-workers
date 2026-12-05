@@ -3,7 +3,7 @@ FROM node:20-slim AS base
 WORKDIR /app
 # openssl is required by Prisma's query engine on debian-slim
 RUN apt-get update -y \
- && apt-get install -y --no-install-recommends openssl ca-certificates \
+ && apt-get install -y --no-install-recommends openssl ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
 
 # --- dependencies + generated Prisma client -------------------------------

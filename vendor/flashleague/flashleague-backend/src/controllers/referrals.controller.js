@@ -1,5 +1,5 @@
 const prisma = require("../config/db");
-const { ensureReferralCode, REWARD_TOKENS } = require("../utils/referrals");
+const { ensureReferralCode, REWARD_TOKENS, REWARD_CASH } = require("../utils/referrals");
 
 // GET /api/referrals/me — the caller's invite code + who they've brought in.
 async function getMyReferrals(req, res, next) {
@@ -23,6 +23,7 @@ async function getMyReferrals(req, res, next) {
       avatarUrl: r.referred.avatarUrl || null,
       status: r.status, // PENDING | COMPLETED
       rewardTokens: r.rewardTokens,
+      rewardCash: r.rewardCash,
       createdAt: r.createdAt,
       completedAt: r.completedAt,
     }));
@@ -32,9 +33,10 @@ async function getMyReferrals(req, res, next) {
       joined: invited.length,
       confirmed: confirmed.length,
       tokensEarned: confirmed.reduce((sum, i) => sum + i.rewardTokens, 0),
+      cashEarned: confirmed.reduce((sum, i) => sum + i.rewardCash, 0),
     };
 
-    res.json({ code, path: `/?ref=${code}`, rewardTokens: REWARD_TOKENS, totals, invited });
+    res.json({ code, path: `/?ref=${code}`, rewardTokens: REWARD_TOKENS, rewardCash: REWARD_CASH, totals, invited });
   } catch (err) {
     next(err);
   }

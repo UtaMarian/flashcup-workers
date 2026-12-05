@@ -25,7 +25,7 @@ jobs:
       - run: npm ci
 
       - name: Smoke — every shared backend module + Prisma client resolves
-        run: node -e "require('./src/shared'); require('./src/jobs/matchScheduler'); require('./src/jobs/energyJob'); require('./src/jobs/managerPollJob'); require('./src/jobs/eventsJob'); require('./src/jobs/dailyBonusJob'); console.log('workers load OK')"
+        run: node -e "require('./src/shared'); require('./src/jobs/matchScheduler'); require('./src/jobs/energyJob'); require('./src/jobs/managerPollJob'); require('./src/jobs/eventsJob'); require('./src/jobs/dailyBonusJob'); require('./src/jobs/pushRemindersJob'); console.log('workers load OK')"
 
   # ------------------------------------------------------------- PUBLISH ----
   publish:

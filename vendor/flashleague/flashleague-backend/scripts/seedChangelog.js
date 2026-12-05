@@ -10,6 +10,28 @@ const prisma = new PrismaClient();
 // Each translation is { title, intro?, items: [{ type, text }] }.
 const SEED = [
   {
+    version: "3.1.0",
+    releaseDate: "3 dec. 2026",
+    ro: {
+      title: "Bara de șanse la pariuri",
+      intro: "Pronosticurile sunt acum mai ușor de citit dintr-o privire.",
+      items: [
+        { type: "new", text: "Sub fiecare meci din Pronosticuri apare o bară subțire care arată spre echipa cu șanse mai mari: albastru spre gazde, roșu spre oaspeți." },
+        { type: "new", text: "Șansele sunt estimate din nivelul total al lotului, avantajul terenului propriu și influența din peluză. Ține mouse-ul pe bară ca să vezi procentul — e o estimare, nu un rezultat stabilit." },
+        { type: "improved", text: "Am scos afișajul la hover cu influența și nivelul de la marginile rândului; bara le combină pe amândouă." },
+      ],
+    },
+    en: {
+      title: "Win-chance bar on predictions",
+      intro: "Predictions are now easier to read at a glance.",
+      items: [
+        { type: "new", text: "A thin bar under every match in Predictions leans toward the side with the better chance: blue toward the home team, red toward the away team." },
+        { type: "new", text: "Chances are estimated from total squad level, home advantage and crowd influence. Hover the bar to see the percentage — it's an estimate, not a fixed result." },
+        { type: "improved", text: "Removed the hover readout of influence and level at the row edges; the bar now combines both." },
+      ],
+    },
+  },
+  {
     version: "3.0.0",
     releaseDate: "30 nov. 2026",
     ro: {

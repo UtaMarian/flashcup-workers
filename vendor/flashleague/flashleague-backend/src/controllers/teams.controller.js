@@ -53,7 +53,52 @@ async function listTeams(req, res, next) {
   }
 }
 
-// GET /api/teams/:id  — includes full squad
+// Current-season stats for each player of `team`, scoped to this club's
+// matches in every competition of the ACTIVE season (league, domestic cup,
+// supercup, continental cups):
+//   influence — crowd influence from the choreographies they built,
+//   mvps      — matches in which they were named MVP,
+//   goals     — goals they scored for this club.
+// Returns { [userId]: { influence, mvps, goals } }.
+async function seasonStatsByPlayer(team) {
+  const season = await prisma.season.findFirst({ where: { status: "ACTIVE" }, orderBy: { number: "desc" }, select: { id: true } });
+  if (!season) return {};
+  const leagueIds = (await prisma.league.findMany({ where: { seasonId: season.id }, select: { id: true } })).map((l) => l.id);
+  if (!leagueIds.length) return {};
+  const playerIds = team.players.map((p) => p.id);
+  const [influenceRows, mvpRows, goalRows] = await Promise.all([
+    prisma.choreography.groupBy({
+      by: ["authorId"],
+      _sum: { influence: true },
+      where: { teamId: team.id, match: { leagueId: { in: leagueIds } } },
+    }),
+    prisma.matchReward.groupBy({
+      by: ["userId"],
+      _count: { _all: true },
+      where: {
+        isMvp: true,
+        userId: { in: playerIds },
+        match: { leagueId: { in: leagueIds }, OR: [{ homeTeamId: team.id }, { awayTeamId: team.id }] },
+      },
+    }),
+    prisma.matchEvent.groupBy({
+      by: ["scorerId"],
+      _count: { _all: true },
+      where: { type: "GOAL", teamId: team.id, scorerId: { in: playerIds }, match: { leagueId: { in: leagueIds } } },
+    }),
+  ]);
+  const out = {};
+  const at = (id) => (out[id] ||= { influence: 0, mvps: 0, goals: 0 });
+  influenceRows.forEach((r) => { at(r.authorId).influence = r._sum.influence || 0; });
+  mvpRows.forEach((r) => { at(r.userId).mvps = r._count._all; });
+  goalRows.forEach((r) => { at(r.scorerId).goals = r._count._all; });
+  return out;
+}
+
+const withSeasonStats = (players, stats) =>
+  players.map((p) => ({ ...p, seasonInfluence: stats[p.id]?.influence || 0, seasonMvps: stats[p.id]?.mvps || 0, seasonGoals: stats[p.id]?.goals || 0 }));
+
+// GET /api/teams/:id  — includes full squad (+ each player's season influence / MVPs)
 async function getTeam(req, res, next) {
   try {
     const team = await prisma.team.findUnique({
@@ -69,8 +114,9 @@ async function getTeam(req, res, next) {
       },
     });
     if (!team) return res.status(404).json({ error: "Echipa nu există." });
-    const lineup = await getLineupOrder(team.id);
-    res.json({ team: { ...team, lineup } });
+    const [lineup, stats] = await Promise.all([getLineupOrder(team.id), seasonStatsByPlayer(team)]);
+    const players = withSeasonStats(team.players, stats);
+    res.json({ team: { ...team, players, lineup } });
   } catch (err) {
     next(err);
   }
@@ -199,32 +245,15 @@ async function getTeamProfile(req, res, next) {
         players: {
           select: {
             id: true, firstName: true, lastName: true, position: true, nationality: true,
-            level: true, totalGoals: true, totalAssists: true, totalMatches: true, status: true, role: true,
+            level: true, totalGoals: true, totalAssists: true, totalMatches: true, status: true, role: true, lastLoginAt: true,
           },
         },
       },
     });
     if (!team) return res.status(404).json({ error: "Echipa nu există." });
 
-    // Current season's leagues (own LIGA + its CUPA_INTERNA, if any), used to
-    // scope "influență adăugată în sezonul curent" per player.
-    let seasonLeagueIds = [];
-    if (team.league && team.league.status === "ACTIVE") {
-      const cup = await prisma.league.findFirst({ where: { parentLeagueId: team.league.id, type: "CUPA_INTERNA" } });
-      seasonLeagueIds = [team.league.id, ...(cup ? [cup.id] : [])];
-    }
-
-    const squad = await Promise.all(team.players.map(async (p) => {
-      let seasonInfluence = 0;
-      if (seasonLeagueIds.length) {
-        const agg = await prisma.choreography.aggregate({
-          _sum: { influence: true },
-          where: { authorId: p.id, teamId: team.id, match: { leagueId: { in: seasonLeagueIds } } },
-        });
-        seasonInfluence = agg._sum.influence || 0;
-      }
-      return { ...p, seasonInfluence };
-    }));
+    // "Influență adăugată în sezonul curent" per player.
+    const squad = withSeasonStats(team.players, await seasonStatsByPlayer(team));
 
     const totalLevel = team.players.filter(p => p.status === "ACTIVE").reduce((sum, p) => sum + p.level, 0);
 

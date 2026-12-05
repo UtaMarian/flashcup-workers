@@ -6,6 +6,7 @@ const {
 const { listPosts, createPost, getTeamFeed } = require("../controllers/posts.controller");
 const { authenticate } = require("../middleware/auth");
 const { requireRole } = require("../middleware/role");
+const { contentLimiters } = require("../middleware/rateLimit");
 
 const router = express.Router();
 
@@ -25,7 +26,7 @@ router.patch("/:id/league", authenticate, requireRole("ADMIN"), assignLeague);
 // Club news feed — nested under the team.
 router.get("/:id/feed", authenticate, getTeamFeed);
 router.get("/:id/posts", authenticate, listPosts);
-router.post("/:id/posts", authenticate, createPost);
+router.post("/:id/posts", authenticate, contentLimiters("team-post"), createPost);
 
 // Manager-election poll — any squad member.
 router.get("/:teamId/manager-poll", authenticate, getManagerPoll);

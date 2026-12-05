@@ -1,5 +1,6 @@
 const express = require("express");
 const {
+  getEconomy,
   getMe, updateProfile, changePassword, train, chooseTrait, resign, joinTeam, getPlayerProfile,
   listMyTransferOffers, acceptTransferOffer, declineTransferOffer, getMyCard, updateMyCard,
   getShop, createShopCheckout, getShopOrderStatus, buyTokenEnergy, claimDailyGift,
@@ -15,6 +16,7 @@ router.get("/:id/profile", getPlayerProfile);
 router.use(authenticate);
 
 router.get("/me", getMe);
+router.get("/economy", getEconomy);
 router.patch("/me", updateProfile);
 router.patch("/me/password", changePassword);
 router.post("/me/train", train);

@@ -9,6 +9,7 @@ const { getStripeClient } = require("../config/stripe");
 const { bumpMissions } = require("../services/missionsService");
 const { trackFeature, trackEconomy } = require("../services/analyticsService");
 const { syncAchievements } = require("../services/achievementsService");
+const { getGameSettings } = require("../services/settingsService");
 const { TRAIT_TIERS, TRAIT_RESPEC_TOKENS, parseTraits } = require("../utils/traits");
 
 // Absolute origin the player's browser is served from — used to build the
@@ -86,7 +87,7 @@ const STREAK_STEP_PCT = 15;
 const STREAK_CAP_DAYS = 7;
 const STREAK_WEEK_TOKENS = 2;
 
-function dailyGiftState(user) {
+function dailyGiftState(user, settings) {
   const last = user.lastDailyGiftAt ? new Date(user.lastDailyGiftAt).getTime() : 0;
   const availableAtMs = last ? last + DAY_MS : 0;
   const ready = Date.now() >= availableAtMs;
@@ -99,7 +100,7 @@ function dailyGiftState(user) {
   return {
     ready,
     availableAt: availableAtMs ? new Date(availableAtMs).toISOString() : null,
-    cash: Math.round(dailyCashForLevel(user.level) * (1 + bonusPct / 100)),
+    cash: Math.round(dailyCashForLevel(user.level, settings) * (1 + bonusPct / 100)),
     tokens: 1 + (nextStreak % STREAK_CAP_DAYS === 0 ? STREAK_WEEK_TOKENS : 0),
     streak,
     nextStreak,
@@ -403,6 +404,34 @@ async function updateMyCard(req, res, next) {
   }
 }
 
+/**
+ * Fields of a user that anyone may see on GET /players/:id/profile (the route
+ * needs no login). An allow-list on purpose: a new column on User stays
+ * private until it is added here — email, OAuth ids, verification / reset
+ * codes, economy and energy state must never leave through this route.
+ */
+const PUBLIC_PROFILE_FIELDS = [
+  "id", "firstName", "lastName", "avatarUrl", "role", "position", "nationality",
+  "teamId", "level", "traitsJson", "shirtNumber", "shirtName",
+  "attrSpeed", "attrTechnique", "attrPassing", "attrPhysical", "attrDefense", "attrAttack",
+  "totalGoals", "totalAssists", "totalMatches", "mvpCount", "createdAt",
+];
+const PUBLIC_TEAM_FIELDS = ["id", "name", "city", "colorHex", "colorHex2", "logoUrl", "leagueId"];
+const PUBLIC_LEAGUE_FIELDS = ["id", "name", "type", "season", "status", "flag", "seasonNumber"];
+
+const pick = (obj, keys) => Object.fromEntries(keys.filter(k => obj[k] !== undefined).map(k => [k, obj[k]]));
+
+function toPublicProfile(user) {
+  const out = pick(user, PUBLIC_PROFILE_FIELDS);
+  if (user.team) {
+    out.team = pick(user.team, PUBLIC_TEAM_FIELDS);
+    if (user.team.league) out.team.league = pick(user.team.league, PUBLIC_LEAGUE_FIELDS);
+  } else {
+    out.team = null;
+  }
+  return out;
+}
+
 async function getPlayerProfile(req, res, next) {
   try {
     const user = await prisma.user.findUnique({
@@ -443,10 +472,9 @@ async function getPlayerProfile(req, res, next) {
       seasonStats = { goals, assists };
     }
 
-    const { passwordHash, ...publicFields } = user;
     const [achievements, card] = await Promise.all([syncAchievements(user), playerCard.getCard(user.id)]);
 
-    res.json({ user: publicFields, trophies, teamHistory, transfers, seasonStats, achievements, card });
+    res.json({ user: toPublicProfile(user), trophies, teamHistory, transfers, seasonStats, achievements, card });
   } catch (err) {
     next(err);
   }
@@ -501,7 +529,7 @@ async function getShop(req, res) {
     bundle: SHOP_BUNDLE,
     starterPack: STARTER_PACK,
     starterPackClaimed: !!u.starterPackClaimedAt,
-    dailyGift: dailyGiftState(u),
+    dailyGift: dailyGiftState(u, await getGameSettings()),
     energy: u.energy,
     energyMax: ENERGY_MAX,
     cash: u.cash,
@@ -669,7 +697,7 @@ async function buyTokenEnergy(req, res, next) {
 async function claimDailyGift(req, res, next) {
   try {
     const user = req.user;
-    const state = dailyGiftState(user);
+    const state = dailyGiftState(user, await getGameSettings());
     if (!state.ready) {
       return res.status(409).json({ error: "Cadoul zilnic nu este încă disponibil.", availableAt: state.availableAt });
     }
@@ -701,7 +729,24 @@ async function claimDailyGift(req, res, next) {
   }
 }
 
+// GET /api/players/economy — the admin-editable, level-scaled economy numbers
+// the client needs to preview rewards (e.g. the daily gift in the header).
+async function getEconomy(req, res, next) {
+  try {
+    const s = await getGameSettings();
+    res.json({
+      dailyGiftBaseCash: s.dailyGiftBaseCash,
+      dailyGiftCashPerLevel: s.dailyGiftCashPerLevel,
+      betStakeBase: s.betStakeBase,
+      betStakePerLevel: s.betStakePerLevel,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
+  getEconomy,
   getMe, updateProfile, changePassword, train, chooseTrait, resign, joinTeam, getPlayerProfile,
   listMyTransferOffers, acceptTransferOffer, declineTransferOffer, getMyCard, updateMyCard,
   getShop, createShopCheckout, getShopOrderStatus, buyTokenEnergy, claimDailyGift,

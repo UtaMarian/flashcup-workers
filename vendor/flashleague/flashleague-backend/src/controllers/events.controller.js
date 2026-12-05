@@ -4,7 +4,9 @@ const {
   EVENT_TYPES, EVENT_TYPE_KEYS, config, syncEventStatuses, getActiveEvents,
 } = require("../services/eventsService");
 const { VALID_POSITIONS } = require("./auth.controller");
-const { betAmountForLevel } = require("../utils/predictions");
+const { betAmountForLevel, lockedOdds } = require("../utils/predictions");
+const { canBetOnLeague } = require("../services/predictionVisibility");
+const { getGameSettings } = require("../services/settingsService");
 const { levelFromTotalXp } = require("../utils/xp");
 
 function publicUser(user) {
@@ -378,26 +380,33 @@ async function applySuperbet(req, res, next) {
     if (new Date(match.scheduledAt) <= new Date()) {
       return res.status(409).json({ error: "Meciul a început deja." });
     }
+    if (!(await canBetOnLeague(req.user, match.leagueId))) {
+      return res.status(403).json({ error: "Poți paria doar pe competițiile echipei tale (campionat, cupă și supercupă națională) și pe competițiile internaționale." });
+    }
 
     const multiplier = event.config.multiplier ?? 10;
     const existing = await prisma.prediction.findUnique({
       where: { userId_matchId: { userId: req.user.id, matchId: match.id } },
     });
 
+    const settings = await getGameSettings();
     const result = await prisma.$transaction(async (tx) => {
       let prediction;
       let cashSpent = 0;
       if (existing) {
         if (existing.superMultiplier) throw Object.assign(new Error("Ai aplicat deja un superpariu pe acest meci."), { status: 409 });
-        prediction = await tx.prediction.update({ where: { id: existing.id }, data: { superMultiplier: multiplier } });
+        prediction = await tx.prediction.update({
+          where: { id: existing.id },
+          data: { superMultiplier: multiplier, odds: lockedOdds(multiplier) },
+        });
       } else {
-        const stake = betAmountForLevel(req.user.level);
+        const stake = betAmountForLevel(req.user.level, settings);
         if (req.user.cash < stake) throw Object.assign(new Error(`Nu ai suficienți bani pentru miză. Cost: ${stake}, disponibil: ${req.user.cash}.`), { status: 409 });
         const r = await tx.user.updateMany({ where: { id: req.user.id, cash: { gte: stake } }, data: { cash: { decrement: stake } } });
         if (r.count === 0) throw Object.assign(new Error(`Nu ai suficienți bani pentru miză. Cost: ${stake}.`), { status: 409 });
         cashSpent = stake;
         prediction = await tx.prediction.create({
-          data: { userId: req.user.id, matchId: match.id, choice: "1", stake, superMultiplier: multiplier },
+          data: { userId: req.user.id, matchId: match.id, choice: "1", stake, superMultiplier: multiplier, odds: lockedOdds(multiplier) },
         });
       }
       await tx.gameEventClaim.create({

@@ -1,5 +1,6 @@
 const prisma = require("../config/db");
 const { AUTHORITY, setAuthority } = require("./authorityService");
+const { notifyUsers } = require("./pushService");
 
 const POLL_DURATION_MS = 24 * 60 * 60 * 1000;
 const PASS_RATIO = 0.51;
@@ -55,7 +56,7 @@ async function resolvePoll(pollId) {
   const passed = (noConfidence ? stillManager : candidateOk) && (yes + no) > 0 && yes / (yes + no) >= ratio;
   const now = new Date();
 
-  await prisma.$transaction(async (tx) => {
+  const applied = await prisma.$transaction(async (tx) => {
     const flip = await tx.managerPoll.updateMany({
       where: { id: poll.id, status: "OPEN" },
       data: { status: passed ? "PASSED" : "FAILED", resolvedAt: now },
@@ -88,6 +89,14 @@ async function resolvePoll(pollId) {
     await tx.post.create({ data: { teamId: poll.teamId, authorId: poll.startedById, type: "TEXT", text } });
     return true;
   });
+  if (applied && passed && !noConfidence) {
+    notifyUsers([poll.candidateId], {
+      title: "Ești noul manager! 🎉",
+      body: `Coechipierii te-au ales manager (${pct(yes, no)}% DA). Intră să-ți conduci echipa.`,
+      url: "/manager",
+      tag: `manager-${poll.id}`,
+    });
+  }
   return prisma.managerPoll.findUnique({ where: { id: poll.id } });
 }
 

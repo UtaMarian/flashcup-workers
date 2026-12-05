@@ -4,6 +4,7 @@ const {
   SQUAD_LIMIT, OFFER_TTL_MS, expireStaleOffers, marketValue, priceVerdict, offerExpiresAt,
 } = require("../services/transferService");
 const { AUTHORITY } = require("../services/authorityService");
+const { notifyUsers } = require("../services/pushService");
 
 const PLAYER_SUMMARY = {
   id: true, firstName: true, lastName: true, position: true, nationality: true,
@@ -303,6 +304,18 @@ async function listFreeAgents(req, res, next) {
   } catch (err) { next(err); }
 }
 
+/** Push to the player an offer is addressed to (fire-and-forget). */
+function notifyTransferOffer(targetUserId, teamId, offerId) {
+  prisma.team.findUnique({ where: { id: teamId }, select: { name: true } })
+    .then((team) => notifyUsers([targetUserId], {
+      title: "Ofertă de transfer nouă",
+      body: `${team?.name || "Un club"} vrea să te transfere. Ai 72 de ore să răspunzi.`,
+      url: "/",
+      tag: `offer-${offerId}`,
+    }))
+    .catch(() => {});
+}
+
 // POST /api/manager/transfer-offers   { targetUserId }
 async function sendTransferOffer(req, res, next) {
   try {
@@ -327,6 +340,7 @@ async function sendTransferOffer(req, res, next) {
     const offer = await prisma.transferOffer.create({
       data: { kind: "FREE_AGENT", targetUserId, toTeamId: teamId, fromManagerId: req.user.id, fee: 0 },
     });
+    notifyTransferOffer(targetUserId, teamId, offer.id);
     res.status(201).json({ offer });
   } catch (err) { next(err); }
 }
@@ -474,6 +488,7 @@ async function buyTransferListing(req, res, next) {
         fee: listing.price,
       },
     });
+    notifyTransferOffer(listing.playerId, teamId, offer.id);
     res.status(201).json({ offer });
   } catch (err) { next(err); }
 }

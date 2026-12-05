@@ -1,11 +1,16 @@
 const prisma = require("../config/db");
-const { betAmountForLevel, truncateToDay } = require("../utils/predictions");
-const { oddsForMatches } = require("../services/squadService");
+const { betAmountForLevel, truncateToDay, lockedOdds } = require("../utils/predictions");
+const { bettingContext, isLeagueVisible, canBetOnLeague } = require("../services/predictionVisibility");
 const { bumpMissions } = require("../services/missionsService");
 const { trackFeature, trackEconomy } = require("../services/analyticsService");
+const { getGameSettings } = require("../services/settingsService");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DAY_OFFSET = { yesterday: -1, today: 0, tomorrow: 1 };
+const BOARD_TYPE_ORDER = [
+  "LIGA", "CUPA_INTERNA", "CUPA_CAMPIONILOR", "CUPA_INTERNATIONALA",
+  "SUPERCUPA_NATIONALA", "SUPERCUPA_INTERNATIONALA",
+];
 
 // Resolves ?day=yesterday|today|tomorrow to a [start, end) local-day window.
 // Returns null for an invalid value.
@@ -17,8 +22,11 @@ function dayWindow(dayParam) {
 }
 
 // GET /api/predictions/board?day=yesterday|today|tomorrow
-// Lightweight index of the day's competitions — every league/cup with at
-// least one match scheduled that day, plus the caller's WON/total progress
+// Lightweight index of the day's competitions — the leagues/cups with at
+// least one match scheduled that day that the caller may bet on (their team's
+// championship + national cup, the continental cups and the supercups — see
+// services/predictionVisibility.js; plus any competition where they already
+// hold a bet that day), with the caller's WON/total progress
 // and token-reward state per competition. Deliberately carries NO match or
 // team detail: the client hydrates each competition's rows separately via
 // GET /board/:leagueId, so the page paints fast and the DB is hit with one
@@ -31,33 +39,43 @@ async function getBoard(req, res, next) {
 
     const user = req.user;
 
-    const matches = await prisma.match.findMany({
-      where: { scheduledAt: { gte: win.start, lt: win.end } },
-      select: {
-        id: true,
-        leagueId: true,
-        league: { select: { id: true, name: true, type: true, flag: true } },
-      },
-      orderBy: [{ leagueId: "asc" }, { scheduledAt: "asc" }],
-    });
+    const [allMatches, ctx, settings] = await Promise.all([
+      prisma.match.findMany({
+        where: { scheduledAt: { gte: win.start, lt: win.end } },
+        select: {
+          id: true,
+          leagueId: true,
+          league: { select: { id: true, name: true, type: true, flag: true, parentLeagueId: true } },
+        },
+        orderBy: [{ leagueId: "asc" }, { scheduledAt: "asc" }],
+      }),
+      bettingContext(user),
+      getGameSettings(),
+    ]);
 
-    if (!matches.length) {
-      return res.json({ day: dayParam, stake: betAmountForLevel(user.level), groups: [] });
+    if (!allMatches.length) {
+      return res.json({ day: dayParam, stake: betAmountForLevel(user.level, settings), groups: [] });
     }
 
-    const matchIds = matches.map(m => m.id);
-    const leagueIds = [...new Set(matches.map(m => m.leagueId))];
+    const myPredictions = await prisma.prediction.findMany({
+      where: { userId: user.id, matchId: { in: allMatches.map(m => m.id) } },
+      select: { matchId: true, outcome: true },
+    });
+    const predictedMatchIds = new Set(myPredictions.map(p => p.matchId));
 
-    const [myPredictions, rewards] = await Promise.all([
-      prisma.prediction.findMany({
-        where: { userId: user.id, matchId: { in: matchIds } },
-        select: { matchId: true, outcome: true },
-      }),
-      prisma.predictionReward.findMany({
-        where: { userId: user.id, leagueId: { in: leagueIds }, day: win.start },
-        select: { id: true, milestone: true, collectedAt: true, leagueId: true },
-      }),
-    ]);
+    // Keep a competition if the caller may bet on it, or if they already hold
+    // a bet in it (placed before this filter existed — so it can be collected).
+    const keepLeague = new Set();
+    for (const m of allMatches) {
+      if (isLeagueVisible(m.league, ctx) || predictedMatchIds.has(m.id)) keepLeague.add(m.leagueId);
+    }
+    const matches = allMatches.filter(m => keepLeague.has(m.leagueId));
+    const leagueIds = [...keepLeague];
+
+    const rewards = await prisma.predictionReward.findMany({
+      where: { userId: user.id, leagueId: { in: leagueIds }, day: win.start },
+      select: { id: true, milestone: true, collectedAt: true, leagueId: true },
+    });
     const outcomeByMatch = Object.fromEntries(myPredictions.map(p => [p.matchId, p.outcome]));
     const rewardsByLeague = {};
     for (const r of rewards) (rewardsByLeague[r.leagueId] ||= []).push(r);
@@ -69,7 +87,16 @@ async function getBoard(req, res, next) {
       if (outcomeByMatch[m.id] === "WON") g.won++;
     }
 
-    const groups = Object.values(byLeague).map(g => ({
+    // Own championship first, then national cup, continental cups, supercups.
+    const typeRank = (type) => {
+      const i = BOARD_TYPE_ORDER.indexOf(type);
+      return i === -1 ? BOARD_TYPE_ORDER.length : i;
+    };
+    const ownFirst = (g) => (g.league.id === ctx.teamLeagueId ? 0 : 1);
+    const ordered = Object.values(byLeague).sort((a, b) =>
+      ownFirst(a) - ownFirst(b) || typeRank(a.league.type) - typeRank(b.league.type));
+
+    const groups = ordered.map(g => ({
       league: { id: g.league.id, name: g.league.name, type: g.league.type, flag: g.league.flag || null },
       progress: { won: g.won, total: g.total },
       rewards: (rewardsByLeague[g.league.id] || [])
@@ -77,7 +104,7 @@ async function getBoard(req, res, next) {
         .map(r => ({ id: r.id, milestone: r.milestone, collected: !!r.collectedAt })),
     }));
 
-    res.json({ day: dayParam, stake: betAmountForLevel(user.level), groups });
+    res.json({ day: dayParam, stake: betAmountForLevel(user.level, settings), groups });
   } catch (err) {
     next(err);
   }
@@ -120,8 +147,6 @@ async function getBoardGroup(req, res, next) {
 
     const now = new Date();
     const isLocked = (m) => m.status !== "SCHEDULED" || !m.homeTeamId || !m.awayTeamId || new Date(m.scheduledAt) <= now;
-    // Live prices only for matches still open for betting.
-    const odds = await oddsForMatches(matches.filter(m => !isLocked(m)));
 
     const rows = matches.map(m => {
       const mine = predictionByMatch[m.id];
@@ -145,7 +170,6 @@ async function getBoardGroup(req, res, next) {
           odds: mine.odds ?? null,
           superMultiplier: mine.superMultiplier || null,
         } : null,
-        odds: odds[m.id] || null,
         locked: isLocked(m),
       };
     });
@@ -183,16 +207,21 @@ async function placePrediction(req, res, next) {
       where: { userId_matchId: { userId: user.id, matchId } },
     });
 
-    // The price is whatever the model quotes right now — locked onto the
-    // prediction, and re-locked if the pick is changed later.
-    const odds = (await oddsForMatches([match]))[match.id]?.[choice] ?? null;
+    // Changing a pick you already hold is always allowed; a new bet only on
+    // the competitions the board shows you.
+    if (!existing && !(await canBetOnLeague(user, match.leagueId))) {
+      return res.status(403).json({ error: "Poți paria doar pe competițiile echipei tale (campionat, cupă și supercupă națională) și pe competițiile internaționale." });
+    }
+
+    // Fixed price for every pick (x2); a SUPERBET keeps its own total (x10).
+    const odds = lockedOdds(existing?.superMultiplier);
 
     if (existing) {
       const prediction = await prisma.prediction.update({ where: { id: existing.id }, data: { choice, odds } });
       return res.json({ prediction, cashRemaining: user.cash });
     }
 
-    const stake = betAmountForLevel(user.level);
+    const stake = betAmountForLevel(user.level, await getGameSettings());
     if (user.cash < stake) {
       return res.status(409).json({ error: `Nu ai suficienți bani. Cost: ${stake}, disponibil: ${user.cash}.` });
     }

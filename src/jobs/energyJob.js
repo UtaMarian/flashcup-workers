@@ -1,7 +1,7 @@
-const cron = require("node-cron");
 const { prisma, logger, eventsService } = require("../shared");
 
 const { getActiveEvent } = eventsService;
+const { scheduleJob } = require("./scheduleJob");
 
 const REGEN_INTERVAL_MS = 5 * 60 * 1000; // +1 energy every 5 minutes (default)
 const ENERGY_CAP = 100;
@@ -48,13 +48,7 @@ async function regenerateEnergy() {
 }
 
 function startEnergyRegenJob() {
-  cron.schedule("* * * * *", async () => {
-    try {
-      await regenerateEnergy();
-    } catch (err) {
-      logger.error({ err }, "[energy-regen] Eroare");
-    }
-  });
+  scheduleJob("energy-regen", "* * * * *", regenerateEnergy);
 
   logger.info("[energy-regen] Pornit — regenerează +1 energie la fiecare 5 minute.");
 }
