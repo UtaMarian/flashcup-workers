@@ -35,12 +35,13 @@ router.delete("/subscriptions", authenticate, async (req, res, next) => {
 // POST /api/push/test — sends a test notification to the caller's devices.
 router.post("/test", authenticate, async (req, res, next) => {
   try {
+    // store: false — a delivery test, not something to keep in the inbox.
     const out = await push.sendToUsers([req.user.id], {
       title: "Flash Cup",
       body: "Notificările sunt active — te anunțăm înainte de meciurile echipei tale. ⚽",
       url: "/",
       tag: "push-test",
-    });
+    }, { store: false }); // a delivery test — keep it out of the in-app inbox
     res.json(out);
   } catch (err) {
     next(err);

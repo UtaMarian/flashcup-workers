@@ -25,6 +25,8 @@ const referralRoutes = require("./routes/referrals.routes");
 const announcementsRoutes = require("./routes/announcements.routes");
 const missionsRoutes = require("./routes/missions.routes");
 const pushRoutes = require("./routes/push.routes");
+const notificationsRoutes = require("./routes/notifications.routes");
+const shareRoutes = require("./routes/share.routes");
 const { handleStripeWebhook } = require("./controllers/stripeWebhook.controller");
 
 const { notFoundHandler, errorHandler } = require("./middleware/errorHandler");
@@ -99,6 +101,8 @@ app.use("/api/referrals", referralRoutes);
 app.use("/api/announcements", announcementsRoutes);
 app.use("/api/missions", missionsRoutes);
 app.use("/api/push", pushRoutes);
+app.use("/api/notifications", notificationsRoutes);
+app.use("/api/share", shareRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

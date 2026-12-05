@@ -1,9 +1,10 @@
-// Web Push notifications (VAPID). Used by both processes: the API (manager
+// Notifications: in-app inbox (model Notification, navbar bell) + Web Push
+// (VAPID). Used by both processes: the API (manager
 // elected, transfer offers) and the worker (kickoff reminders).
 //
 // Configuration — generate a key pair once with `npx web-push generate-vapid-keys`:
 //   VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY   required; without them push is off
-//                                         and every send is a silent no-op
+//                                         (the in-app inbox still works)
 //   VAPID_SUBJECT                         mailto: or https: contact for push services
 //
 // Sends never throw: a notification is a nice-to-have and must not break the
@@ -66,14 +67,49 @@ async function removeSubscription(userId, endpoint) {
   await prisma.pushSubscription.deleteMany({ where: { userId, endpoint: String(endpoint || "") } });
 }
 
+const INBOX_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const clip = (v, n) => (v == null ? null : String(v).slice(0, n));
+
+/** Saves one in-app inbox row per user (see model Notification). Never throws. */
+async function storeNotifications(userIds, payload) {
+  try {
+    const users = await prisma.user.findMany({
+      where: { id: { in: userIds }, status: "ACTIVE", isBot: false },
+      select: { id: true },
+    });
+    if (!users.length) return;
+    const ids = users.map((u) => u.id);
+    await prisma.notification.createMany({
+      data: ids.map((userId) => ({
+        userId,
+        title: clip(payload.title, 200) || "Flash Cup",
+        body: clip(payload.body, 1000) || "",
+        url: payload.url && String(payload.url).startsWith("/") ? clip(payload.url, 300) : null,
+        tag: clip(payload.tag, 100),
+      })),
+    });
+    await prisma.notification.deleteMany({
+      where: { userId: { in: ids }, createdAt: { lt: new Date(Date.now() - INBOX_RETENTION_MS) } },
+    });
+  } catch (err) {
+    logger.error({ err }, "[notifications] Salvare eșuată");
+  }
+}
+
 /**
- * Sends one notification to every device of every user in `userIds`.
+ * Stores the notification in each user's in-app inbox (navbar bell), then —
+ * when VAPID keys are configured — sends it as Web Push to every device of
+ * every user in `userIds`. `store: false` skips the inbox (push only).
  * payload: { title, body, url?, tag? } — `url` is opened on click (same origin).
  */
-async function sendToUsers(userIds, payload, { ttl = DEFAULT_TTL_SEC } = {}) {
-  if (!enabled) return { sent: 0 };
+async function sendToUsers(userIds, payload, { ttl = DEFAULT_TTL_SEC, store = true } = {}) {
   const ids = [...new Set((userIds || []).filter(Boolean))];
   if (!ids.length) return { sent: 0 };
+
+  // Inbox first: it works without VAPID keys or a browser subscription, so
+  // every notification reaches the user somewhere.
+  if (store) await storeNotifications(ids, payload);
+  if (!enabled) return { sent: 0 };
 
   try {
     const subs = await prisma.pushSubscription.findMany({

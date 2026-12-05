@@ -9,11 +9,11 @@ const BATCH = 50;
 /**
  * Every minute: for each match kicking off within the next 10 minutes that
  * hasn't been announced yet, pushes "your match starts soon" to the players
- * of both teams. kickoffReminderSentAt is claimed with a conditional update
+ * of both teams (in-app inbox + Web Push). kickoffReminderSentAt is claimed with a conditional update
  * before sending, so a match is announced at most once.
  */
 async function sendKickoffReminders() {
-  if (!isPushEnabled()) return 0;
+  // Runs even without VAPID keys: sendToUsers also fills the in-app inbox.
   const now = new Date();
   const due = await prisma.match.findMany({
     where: {
@@ -49,13 +49,13 @@ async function sendKickoffReminders() {
     }, { ttl: 15 * 60 });
     sent += out.sent;
   }
-  if (sent) logger.info({ matches: due.length, sent }, "[push] Reamintiri de început de meci trimise");
+  if (due.length) logger.info({ matches: due.length, sent }, "[push] Reamintiri de început de meci trimise");
   return sent;
 }
 
 function startPushRemindersJob() {
   scheduleJob("push-kickoff-reminders", "* * * * *", sendKickoffReminders);
-  logger.info(`[push] Pornit — reamintiri de meci ${isPushEnabled() ? "active" : "DEZACTIVATE (lipsesc cheile VAPID)"}.`);
+  logger.info(`[push] Pornit — reamintiri de meci în inbox; Web Push ${isPushEnabled() ? "activ" : "DEZACTIVAT (lipsesc cheile VAPID)"}.`);
 }
 
 module.exports = { startPushRemindersJob, sendKickoffReminders };

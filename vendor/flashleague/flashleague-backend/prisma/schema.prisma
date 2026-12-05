@@ -222,6 +222,8 @@ model User {
 
   // Web Push endpoints this user enabled notifications on (one per browser/device).
   pushSubscriptions PushSubscription[]
+  // In-app notification inbox (navbar bell) — see model Notification.
+  notifications     Notification[]
 
   // Game-wide announcements this (admin) user posted — see model Announcement.
   announcementsAuthored Announcement[] @relation("AnnouncementAuthor")
@@ -1492,4 +1494,23 @@ model PushSubscription {
   lastUsedAt DateTime?
 
   @@index([userId])
+}
+
+// In-app notification inbox (navbar bell). Every notification the API or the
+// worker sends through pushService.sendToUsers is stored here — also when Web
+// Push is off or the user never enabled it — so nothing is lost. Rows older
+// than 30 days are pruned on write.
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String
+  url       String?
+  tag       String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
 }
