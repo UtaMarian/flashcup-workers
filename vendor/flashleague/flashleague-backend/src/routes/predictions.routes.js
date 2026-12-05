@@ -1,5 +1,5 @@
 const express = require("express");
-const { getBoard, getBoardGroup, placePrediction, cancelPrediction, collectPrediction, collectReward } = require("../controllers/predictions.controller");
+const { getBoard, getBoardGroup, placePrediction, cancelPrediction, collectPrediction, collectReward, getBacklog, collectBacklog } = require("../controllers/predictions.controller");
 const { authenticate } = require("../middleware/auth");
 const { uncollectedSummary } = require("../services/predictionNotifyService");
 
@@ -12,6 +12,8 @@ router.get("/board/:leagueId", authenticate, getBoardGroup);
 router.get("/uncollected", authenticate, async (req, res, next) => {
   try { res.json(await uncollectedSummary(req.user.id)); } catch (err) { next(err); }
 });
+router.get("/backlog", authenticate, getBacklog);
+router.post("/backlog/collect", authenticate, collectBacklog);
 router.post("/", authenticate, placePrediction);
 router.post("/rewards/:id/collect", authenticate, collectReward);
 router.post("/:id/collect", authenticate, collectPrediction);

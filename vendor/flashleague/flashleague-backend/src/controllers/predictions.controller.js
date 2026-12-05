@@ -328,4 +328,102 @@ async function collectReward(req, res, next) {
   }
 }
 
-module.exports = { getBoard, getBoardGroup, placePrediction, cancelPrediction, collectPrediction, collectReward };
+/* ---------------------------------------------------------------- backlog
+   Winnings the board no longer lists: the tabs show yesterday / today /
+   tomorrow only, so a WON pick or a token reward from before yesterday would
+   otherwise sit uncollected forever. The Ieri tab shows them in a section of
+   their own, each collectable on its own or all at once. */
+
+const BACKLOG_LIMIT = 100;
+const backlogCutoff = () => dayWindow("yesterday").start;
+const backlogPredictionsWhere = (userId) => ({
+  userId, outcome: "WON", collectedAt: null, match: { scheduledAt: { lt: backlogCutoff() } },
+});
+const backlogRewardsWhere = (userId) => ({ userId, collectedAt: null, day: { lt: backlogCutoff() } });
+const LEAGUE_BRIEF = { select: { id: true, name: true, type: true, flag: true } };
+const TEAM_BRIEF = { select: { id: true, name: true, colorHex: true, colorHex2: true, logoUrl: true } };
+
+// GET /api/predictions/backlog
+// → { predictions: [...], rewards: [...], totals: { cash, tokens, count }, hasMore }
+async function getBacklog(req, res, next) {
+  try {
+    const userId = req.user.id;
+    const [predictions, rewards, cashAgg, predCount] = await Promise.all([
+      prisma.prediction.findMany({
+        where: backlogPredictionsWhere(userId),
+        select: {
+          id: true, choice: true, stake: true, payout: true, superMultiplier: true,
+          match: {
+            select: {
+              id: true, scheduledAt: true, homeGoals: true, awayGoals: true, penaltyScore: true,
+              league: LEAGUE_BRIEF, homeTeam: TEAM_BRIEF, awayTeam: TEAM_BRIEF,
+            },
+          },
+        },
+        orderBy: { match: { scheduledAt: "desc" } },
+        take: BACKLOG_LIMIT,
+      }),
+      prisma.predictionReward.findMany({
+        where: backlogRewardsWhere(userId),
+        select: { id: true, milestone: true, day: true, league: LEAGUE_BRIEF },
+        orderBy: { day: "desc" },
+        take: BACKLOG_LIMIT,
+      }),
+      prisma.prediction.aggregate({ where: backlogPredictionsWhere(userId), _sum: { payout: true } }),
+      prisma.prediction.count({ where: backlogPredictionsWhere(userId) }),
+    ]);
+    const tokens = await prisma.predictionReward.count({ where: backlogRewardsWhere(userId) });
+
+    res.json({
+      predictions,
+      rewards,
+      totals: { cash: cashAgg._sum.payout || 0, tokens, count: predCount + tokens },
+      hasMore: predCount > predictions.length || tokens > rewards.length,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// POST /api/predictions/backlog/collect
+// Collects every backlog winning at once → { cash, tokens, cashRemaining, tokensRemaining }.
+// Each row is claimed with a guarded update (collectedAt: null), and only the
+// rows this request actually claimed are paid — a double tap pays once.
+async function collectBacklog(req, res, next) {
+  try {
+    const userId = req.user.id;
+    const stamp = new Date();
+    const out = await prisma.$transaction(async (tx) => {
+      const preds = await tx.prediction.findMany({ where: backlogPredictionsWhere(userId), select: { id: true } });
+      const rews = await tx.predictionReward.findMany({ where: backlogRewardsWhere(userId), select: { id: true } });
+      const predIds = preds.map((p) => p.id);
+      const rewIds = rews.map((r) => r.id);
+
+      if (predIds.length) {
+        await tx.prediction.updateMany({ where: { id: { in: predIds }, collectedAt: null }, data: { collectedAt: stamp } });
+      }
+      if (rewIds.length) {
+        await tx.predictionReward.updateMany({ where: { id: { in: rewIds }, collectedAt: null }, data: { collectedAt: stamp } });
+      }
+      const [cashAgg, tokens] = await Promise.all([
+        predIds.length
+          ? tx.prediction.aggregate({ where: { id: { in: predIds }, collectedAt: stamp }, _sum: { payout: true } })
+          : { _sum: { payout: 0 } },
+        rewIds.length ? tx.predictionReward.count({ where: { id: { in: rewIds }, collectedAt: stamp } }) : 0,
+      ]);
+      const cash = cashAgg._sum.payout || 0;
+      const user = (cash || tokens)
+        ? await tx.user.update({ where: { id: userId }, data: { cash: { increment: cash }, tokens: { increment: tokens } }, select: { cash: true, tokens: true } })
+        : await tx.user.findUnique({ where: { id: userId }, select: { cash: true, tokens: true } });
+      return { cash, tokens, cashRemaining: user.cash, tokensRemaining: user.tokens };
+    });
+
+    if (out.cash) trackEconomy("PREDICTION_PAYOUT", { cash: out.cash });
+    if (out.tokens) trackEconomy("PREDICTION_MILESTONE", { tokens: out.tokens });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { getBoard, getBoardGroup, placePrediction, cancelPrediction, collectPrediction, collectReward, getBacklog, collectBacklog };

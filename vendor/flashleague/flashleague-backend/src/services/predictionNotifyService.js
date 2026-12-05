@@ -9,15 +9,16 @@
 // Run by the worker every few minutes (flashcup-workers predictionRemindersJob):
 //   1. new  — a player has wins/tokens not yet announced → one notification
 //             with everything they have left to collect;
-//   2. remind — still uncollected 24h after that → one last reminder (that
-//               lands on the last day the win is still on the board).
+//   2. remind — still uncollected 24h after that → one last reminder.
 // At most one such notification per player per hour (THROTTLE_MS): wins that
 // land inside that window are announced with the next one. Each row is
 // announced at most once and reminded at most once.
+//
+// Every uncollected win stays collectable: the board's Ieri tab lists the ones
+// older than yesterday in a "from earlier days" section (GET /backlog).
 const prisma = require("../config/db");
 const logger = require("../config/logger");
 const { sendToUsers } = require("./pushService");
-const { truncateToDay } = require("../utils/predictions");
 
 const TAG = "pred-collect"; // also the push tag: a newer one replaces the older on the device
 const THROTTLE_MS = 60 * 60 * 1000;
@@ -25,21 +26,14 @@ const REMIND_AFTER_MS = 24 * 60 * 60 * 1000;
 const MAX_USERS_PER_RUN = 300;
 
 const fmtCash = (n) => Math.round(n).toLocaleString("ro-RO");
-const DAY_MS = 24 * 60 * 60 * 1000;
 
-// The Predicții board only lists yesterday / today / tomorrow, so a win can be
-// collected only while its match day is yesterday or later. Older ones are out
-// of reach: never announce them and never count them in the badge.
-function collectableSince(now) {
-  return new Date(truncateToDay(now).getTime() - DAY_MS);
-}
-const collectablePredictions = (now) => ({ outcome: "WON", collectedAt: null, match: { scheduledAt: { gte: collectableSince(now) } } });
-const collectableRewards = (now) => ({ collectedAt: null, day: { gte: collectableSince(now) } });
+const UNCOLLECTED_PREDICTIONS = { outcome: "WON", collectedAt: null };
+const UNCOLLECTED_REWARDS = { collectedAt: null };
 
 /** Users with at least one row matching the phase's "due" condition. */
 async function dueUsers(phase, now) {
-  const predWhere = collectablePredictions(now);
-  const rewWhere = collectableRewards(now);
+  const predWhere = { ...UNCOLLECTED_PREDICTIONS };
+  const rewWhere = { ...UNCOLLECTED_REWARDS };
   if (phase === "new") {
     predWhere.collectNotifiedAt = null;
     rewWhere.collectNotifiedAt = null;
@@ -56,17 +50,17 @@ async function dueUsers(phase, now) {
 }
 
 /** Everything each user still has to collect: { wins, cash, tokens }. */
-async function uncollectedTotals(userIds, now = new Date()) {
+async function uncollectedTotals(userIds) {
   const [preds, rewards] = await Promise.all([
     prisma.prediction.groupBy({
       by: ["userId"],
-      where: { ...collectablePredictions(now), userId: { in: userIds } },
+      where: { ...UNCOLLECTED_PREDICTIONS, userId: { in: userIds } },
       _count: { _all: true },
       _sum: { payout: true },
     }),
     prisma.predictionReward.groupBy({
       by: ["userId"],
-      where: { ...collectableRewards(now), userId: { in: userIds } },
+      where: { ...UNCOLLECTED_REWARDS, userId: { in: userIds } },
       _count: { _all: true },
     }),
   ]);
@@ -84,7 +78,7 @@ function message(phase, { wins, cash, tokens }) {
   const from = wins > 0 ? ` din ${wins} ${wins === 1 ? "pronostic câștigător" : "pronosticuri câștigătoare"}` : " din pronosticuri";
   return phase === "new"
     ? { title: "Ai câștiguri de colectat 💰", body: `Te așteaptă ${what}${from}. Intră la Predicții și colectează-le!` }
-    : { title: "Nu uita de câștiguri! ⏰", body: `Încă n-ai colectat ${what}${from}. Nu le lăsa să expire — colectează-le la Predicții.` };
+    : { title: "Nu uita de câștiguri! ⏰", body: `Încă n-ai colectat ${what}${from}. Sunt ale tale — colectează-le la Predicții.` };
 }
 
 async function runPhase(phase, now) {
@@ -110,7 +104,7 @@ async function runPhase(phase, now) {
     prisma.predictionReward.updateMany({ where: { ...rewWhere, userId: { in: targets } }, data: stamp }),
   ]);
 
-  const totals = await uncollectedTotals(targets, now);
+  const totals = await uncollectedTotals(targets);
   let sent = 0;
   for (const userId of targets) {
     const t = totals.get(userId);
@@ -130,8 +124,8 @@ async function notifyUncollectedPredictions(now = new Date()) {
 }
 
 /** Badge data for one player: { count, cash, tokens } still collectable. */
-async function uncollectedSummary(userId, now = new Date()) {
-  const t = (await uncollectedTotals([userId], now)).get(userId);
+async function uncollectedSummary(userId) {
+  const t = (await uncollectedTotals([userId])).get(userId);
   return { count: t.wins + t.tokens, cash: t.cash, tokens: t.tokens };
 }
 
