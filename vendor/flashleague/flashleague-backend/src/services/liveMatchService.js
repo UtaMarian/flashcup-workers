@@ -204,14 +204,35 @@ async function runLiveTick() {
   return out;
 }
 
-/** Player names for the live feed, from the kickoff snapshot. */
-function nameIndex(state) {
-  const idx = {};
-  for (const p of [...state.homeSquad, ...state.awaySquad]) {
-    idx[p.id] = { id: p.id, firstName: p.firstName, lastName: p.lastName, position: p.position, nationality: p.nationality };
+// Player names for the live feed. The kickoff snapshot only keeps what the
+// simulation reads (toSimPlayer: id, level, slot position, attributes) — no
+// names — so they're looked up once per match and cached here. The squads
+// are fixed at kickoff, so the cache never goes stale during a broadcast.
+const NAME_CACHE_MAX = 200;
+const nameCache = new Map(); // matchId -> Promise<{ [userId]: player }>
+
+function nameIndex(match, state) {
+  let pending = nameCache.get(match.id);
+  if (!pending) {
+    const slot = {};
+    for (const p of [...state.homeSquad, ...state.awaySquad]) slot[p.id] = p.position;
+    pending = prisma.user.findMany({
+      where: { id: { in: Object.keys(slot) } },
+      select: { id: true, firstName: true, lastName: true, shirtName: true, position: true, nationality: true },
+    }).then(rows => {
+      const idx = {};
+      for (const u of rows) idx[u.id] = { ...u, position: slot[u.id] || u.position };
+      return idx;
+    });
+    pending.catch(() => nameCache.delete(match.id)); // retry on the next view
+    if (nameCache.size >= NAME_CACHE_MAX) nameCache.delete(nameCache.keys().next().value);
+    nameCache.set(match.id, pending);
   }
-  return idx;
+  return pending;
 }
+
+const squadNames = (squad, names) => squad.map(p => names[p.id]).filter(Boolean)
+  .map(({ id, firstName, lastName, shirtName, position }) => ({ id, firstName, lastName, shirtName, position }));
 
 /**
  * What a viewer may see of a LIVE match right now: the clock, the score and
@@ -222,7 +243,7 @@ async function liveView(match, now = Date.now()) {
   const state = JSON.parse(match.liveStateJson);
   const minute = liveMinute(match, now);
   const segment = segmentOf(minute);
-  const names = nameIndex(state);
+  const names = await nameIndex(match, state);
   const events = state.result.events
     .filter(e => e.minute <= minute)
     .map(e => ({ ...e, scorer: names[e.scorerId] || null, assistBy: names[e.assistId] || null }));
@@ -239,6 +260,8 @@ async function liveView(match, now = Date.now()) {
     segment,
     score,
     events,
+    // Who's on the pitch, for the text commentary's build-up lines.
+    squads: { home: squadNames(state.homeSquad, names), away: squadNames(state.awaySquad, names) },
     crowd: {
       segment,
       canChant: CHANT_SEGMENTS.includes(segment),
