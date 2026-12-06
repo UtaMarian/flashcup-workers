@@ -464,7 +464,7 @@ async function getPlayerProfile(req, res, next) {
 
     let seasonStats = { goals: 0, assists: 0 };
     if (user.team && user.team.league && user.team.league.status === "ACTIVE") {
-      const cup = await prisma.league.findFirst({ where: { parentLeagueId: user.team.league.id, type: "CUPA_INTERNA" } });
+      const cup = await require("../services/seasonService").nationalCupForLeague(prisma, user.team.league);
       const leagueIds = [user.team.league.id, ...(cup ? [cup.id] : [])];
       const [goals, assists] = await Promise.all([
         prisma.matchEvent.count({ where: { type: "GOAL", scorerId: user.id, match: { leagueId: { in: leagueIds } } } }),
@@ -473,9 +473,12 @@ async function getPlayerProfile(req, res, next) {
       seasonStats = { goals, assists };
     }
 
-    const [achievements, card] = await Promise.all([syncAchievements(user), playerCard.getCard(user.id)]);
+    const [achievements, card, seasonHistory] = await Promise.all([
+      syncAchievements(user), playerCard.getCard(user.id),
+      require("../services/playerSeasonHistory").playerSeasonHistory(user.id),
+    ]);
 
-    res.json({ user: toPublicProfile(user), trophies, teamHistory, transfers, seasonStats, achievements, card });
+    res.json({ user: toPublicProfile(user), trophies, teamHistory, transfers, seasonStats, achievements, card, seasonHistory });
   } catch (err) {
     next(err);
   }

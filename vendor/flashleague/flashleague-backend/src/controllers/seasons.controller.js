@@ -1,5 +1,4 @@
 const seasonService = require("../services/seasonService");
-const seasonEmail = require("../utils/seasonEmail");
 
 // GET /api/seasons   (public) — every season, most recent first.
 async function listSeasons(req, res, next) {
@@ -45,14 +44,13 @@ async function getReadiness(req, res, next) {
 }
 
 // POST /api/seasons/current/close   (admin only)
+// Closes the season into the off-season (prizes, archives, promotion /
+// relegation). The next season is started separately, from Admin → Piramidă
+// (POST /api/pyramid/start-season), which also sends the announcement email.
 async function closeCurrentSeason(req, res, next) {
   try {
-    const result = await seasonService.closeGlobalSeason();
-    // The new season is committed — announce it by email in the background so
-    // the admin's request doesn't wait on hundreds of SMTP sends.
-    const emailsQueued = await seasonEmail.countRecipients();
-    seasonEmail.notifyNewSeason(result);
-    res.json({ ...result, emailsQueued });
+    const result = await seasonService.closeSeason();
+    res.json(result);
   } catch (err) {
     next(err);
   }

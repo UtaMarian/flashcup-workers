@@ -383,7 +383,7 @@ async function playerCard(id) {
   });
   if (!u || u.status !== "ACTIVE") return null;
 
-  const season = await prisma.season.findFirst({ where: { status: "ACTIVE" }, select: { startedAt: true } });
+  const season = await prisma.season.findFirst({ where: { status: { in: ["ACTIVE", "OFF_SEASON"] } }, select: { startedAt: true } });
   const [agg, recent] = await Promise.all([
     prisma.matchPlayerRating.aggregate({
       where: { userId: u.id, ...(season ? { createdAt: { gte: season.startedAt } } : {}) },

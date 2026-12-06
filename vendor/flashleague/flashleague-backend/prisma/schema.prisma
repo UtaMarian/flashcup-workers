@@ -269,6 +269,14 @@ model Team {
   leagueId String?
   league   League? @relation(fields: [leagueId], references: [id])
 
+  // The pyramid Division this club belongs to. During a season it mirrors
+  // league.divisionId; in the off-season (Season.status = OFF_SEASON) it is
+  // the division the club will play in NEXT season — set by promotion /
+  // relegation at season close and editable by the admin before the new
+  // season starts (src/services/pyramidService.js).
+  divisionId String?
+  division   Division? @relation(fields: [divisionId], references: [id])
+
   // Club treasury — separate from individual players' cash. Funded by
   // season-end prize money (src/services/seasonService.js).
   budget Int @default(100000)
@@ -302,6 +310,7 @@ model Team {
   shortlist          TransferShortlist[]
 
   @@index([leagueId])
+  @@index([divisionId])
 }
 
 // A team's saved starting XI (Prim 11) + tactic settings. One per team —
@@ -341,11 +350,61 @@ model Lineup {
 model Season {
   id        String    @id @default(cuid())
   number    Int       @unique
-  status    String    @default("ACTIVE") // ACTIVE | FINISHED
+  // ACTIVE     — matches are being played.
+  // OFF_SEASON — closed (prizes, archives, promotion/relegation done), the
+  //              admin may now reshape the pyramid; the next season has not
+  //              been started yet.
+  // FINISHED   — closed and the next season has started.
+  status    String    @default("ACTIVE")
   startedAt DateTime  @default(now())
   closedAt  DateTime?
 
   leagues League[]
+}
+
+// One level of a country's league pyramid ("Liga 2 România" = RO, tier 2).
+// Unlike League (one row per season), a Division is permanent: every season
+// a fresh LIGA League is created for each active Division from the clubs whose
+// Team.divisionId points at it. One division per (country, tier) — no
+// parallel series. Pyramid edits are allowed only in the off-season.
+model Division {
+  id          String  @id @default(cuid())
+  name        String
+  // Pyramid identity: every division with the same countryCode forms one
+  // pyramid and shares one Cupa Națională. Usually the ISO code of `flag`.
+  countryCode String
+  countryName String?
+  flag        String? // display flag (ISO 3166-1 alpha-2), copied onto each season's League
+  tier        Int     @default(1) // 1 = top flight
+  active      Boolean @default(true)
+
+  // Direct movement at season close: the top `promotionSlots` go up to
+  // tier-1, the bottom `relegationSlots` go down to tier+1. Ignored when
+  // there is no division above / below.
+  promotionSlots  Int @default(0)
+  relegationSlots Int @default(0)
+
+  // Continental qualification (counted from 1st place, champions first).
+  qualifyChampionsSlots     Int @default(0)
+  qualifyInternationalSlots Int @default(0)
+
+  // Share (percent) of the base league prizes (GameSettings) paid in this
+  // division: team/player cash for the final standings and the influence
+  // top-3. Defaults by tier when created (100 / 60 / 40 / 25).
+  prizePercent Int @default(100)
+
+  matchDayStartHour Int     @default(16)
+  matchDayEndHour   Int     @default(22)
+  daysBetweenRounds Int     @default(1)
+  doubleRoundRobin  Boolean @default(true)
+
+  teams   Team[]
+  leagues League[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([countryCode, tier])
 }
 
 // A League row represents one competition instance: a league (Liga), or one
@@ -374,6 +433,13 @@ model League {
   seasonRef    Season? @relation(fields: [seasonId], references: [id])
   seasonNumber Int?
 
+  // Pyramid placement. LIGA: the Division this season's edition belongs to.
+  // countryCode is set on LIGA, CUPA_INTERNA and SUPERCUPA_NATIONALA — the
+  // national cup / supercup belong to a country, not to one division.
+  divisionId  String?
+  division    Division? @relation(fields: [divisionId], references: [id])
+  countryCode String?
+
   // Set by src/services/seasonService.js closeSeason() once every match is
   // PLAYED — the champion for a LIGA, or the knockout winner for a cup.
   winnerTeamId String?
@@ -391,6 +457,14 @@ model League {
   qualifyChampionsSlots      Int @default(2)
   qualifyInternationalSlots  Int @default(2)
 
+  // Snapshot of the division rules for this edition (pyramid): effective
+  // promotion / relegation places (0 when there is no division above /
+  // below), the tier and the prize share. Set by startNewSeason.
+  tier            Int?
+  promotionSlots  Int @default(0)
+  relegationSlots Int @default(0)
+  prizePercent    Int @default(100)
+
   // Set only on an auto-generated CUPA_INTERNA league — points back at the
   // LIGA whose POST /start triggered its creation. Cupa Campionilor / Cupa
   // Internațională are season-wide (not tied to one LIGA) and leave this
@@ -405,6 +479,9 @@ model League {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([divisionId])
+  @@index([seasonId, countryCode])
 }
 
 model Match {
@@ -893,6 +970,14 @@ model TeamSeasonRecord {
   goalsFor     Int?
   goalsAgainst Int?
 
+  // Pyramid snapshot: the division played in, its tier, and what the season
+  // led to — PROMOTED | RELEGATED | STAYED, and CHAMPIONS | INTERNATIONAL
+  // (continental qualification) or null.
+  divisionId    String?
+  tier          Int?
+  movement      String?
+  qualification String?
+
   createdAt DateTime @default(now())
 
   @@unique([seasonNumber, teamId])
@@ -987,6 +1072,10 @@ model SeasonArchive {
   leagueType       String
   championTeamId   String?
   championTeamName String?
+  // Pyramid context (LIGA archives): tier 1 = top flight. Null for cups and
+  // for archives written before the pyramid existed.
+  tier             Int?
+  countryCode      String?
   closedAt         DateTime @default(now())
 
   standings  SeasonArchiveStanding[]

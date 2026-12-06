@@ -4,6 +4,12 @@ const { generateRoundRobin, generateKnockoutBracket } = require("../utils/fixtur
 const { generateKickoffTimes, addDays } = require("../utils/matchTimes");
 const { getGameSettings } = require("./settingsService");
 
+/** A LIGA edition's prize multiplier (prizePercent / 100; 1 for legacy rows). */
+function prizeScale(league) {
+  const p = league?.prizePercent;
+  return Number.isFinite(p) && p >= 0 ? p / 100 : 1;
+}
+
 /** Linear interpolation between settings.leaguePlayerMaxCash (1st place) and ...MinCash (last place). */
 function leaguePlayerCash(position, totalTeams, settings) {
   if (totalTeams <= 1) return settings.leaguePlayerMaxCash;
@@ -11,14 +17,43 @@ function leaguePlayerCash(position, totalTeams, settings) {
   return Math.round(settings.leaguePlayerMaxCash - t * (settings.leaguePlayerMaxCash - settings.leaguePlayerMinCash));
 }
 
-/** Finds the currently ACTIVE season, lazily creating Season #1 if none exists yet. */
+/**
+ * Season statuses that make a season "the current one" — the one players see:
+ * ACTIVE while it is played, OFF_SEASON between its close and the start of
+ * the next one (its final standings stay on screen meanwhile).
+ */
+const CURRENT_SEASON_STATUSES = ["ACTIVE", "OFF_SEASON"];
+
+/** The current season (ACTIVE or OFF_SEASON) or null. */
+function findCurrentSeason(client = prisma) {
+  return client.season.findFirst({ where: { status: { in: CURRENT_SEASON_STATUSES } }, orderBy: { number: "desc" } });
+}
+
+/**
+ * The current season, lazily creating one if none exists yet — as an
+ * OFF_SEASON "pre-season" on a fresh install, so the admin builds the pyramid
+ * first and then starts it (startNewSeason activates it in place).
+ */
 async function getOrCreateCurrentSeason() {
-  let season = await prisma.season.findFirst({ where: { status: "ACTIVE" }, orderBy: { number: "desc" } });
+  let season = await findCurrentSeason();
   if (!season) {
     const last = await prisma.season.findFirst({ orderBy: { number: "desc" } });
-    season = await prisma.season.create({ data: { number: (last?.number || 0) + 1, status: "ACTIVE" } });
+    season = await prisma.season.create({ data: { number: (last?.number || 0) + 1, status: "OFF_SEASON" } });
   }
   return season;
+}
+
+/**
+ * The Cupa Națională a LIGA's clubs play in: the country-wide one of the
+ * league's season (pyramid) or, failing that, the one tied to this league
+ * (seasons from before the pyramid).
+ */
+async function nationalCupForLeague(client, league) {
+  if (league.countryCode && league.seasonId) {
+    const cup = await client.league.findFirst({ where: { seasonId: league.seasonId, type: "CUPA_INTERNA", countryCode: league.countryCode } });
+    if (cup) return cup;
+  }
+  return client.league.findFirst({ where: { parentLeagueId: league.id, type: "CUPA_INTERNA" } });
 }
 
 /** All seasons, most recent first. */
@@ -276,7 +311,7 @@ async function leagueReadiness(league) {
   const ligaDone = await isLeagueFullyPlayed(league.id);
   if (!ligaDone) return { ready: false, reason: "Mai sunt meciuri de campionat nejucate." };
 
-  const internalCup = await prisma.league.findFirst({ where: { parentLeagueId: league.id, type: "CUPA_INTERNA" } });
+  const internalCup = await nationalCupForLeague(prisma, league);
   if (internalCup) {
     const cupDone = await isLeagueFullyPlayed(internalCup.id);
     if (!cupDone) return { ready: false, reason: "Mai sunt meciuri de Cupă Națională nejucate." };
@@ -293,6 +328,8 @@ async function leagueReadiness(league) {
  */
 async function globalSeasonReadiness() {
   const season = await getOrCreateCurrentSeason();
+  // Already closed: nothing to close until the next season has been started.
+  if (season.status === "OFF_SEASON") return { season, offSeason: true, ready: false, leagues: [] };
   const ligas = await prisma.league.findMany({ where: { seasonId: season.id, type: "LIGA", status: "ACTIVE" } });
 
   const leagues = [];
@@ -307,12 +344,15 @@ async function globalSeasonReadiness() {
 }
 
 /** Shared knockout-league builder used by the internal cup and the two season-wide continental cups. */
-async function buildKnockoutLeague(tx, { name, type, flag, seasonId, seasonNumber, parentLeagueId, teamIds, startDate, hours, daysBetweenRounds }) {
+async function buildKnockoutLeague(tx, { name, type, flag, countryCode, seasonId, seasonNumber, parentLeagueId, teamIds, startDate, hours, daysBetweenRounds }) {
   const { preliminaryMatches, mainRounds } = generateKnockoutBracket(teamIds);
   if (mainRounds.length === 0) return null;
 
   const cupLeague = await tx.league.create({
-    data: { name, type, flag: flag || null, season: `Sezon ${seasonNumber}`, seasonId, seasonNumber, status: "ACTIVE", parentLeagueId: parentLeagueId || null },
+    data: {
+      name, type, flag: flag || null, countryCode: countryCode || null,
+      season: `Sezon ${seasonNumber}`, seasonId, seasonNumber, status: "ACTIVE", parentLeagueId: parentLeagueId || null,
+    },
   });
 
   let roundIndex = 0;
@@ -425,11 +465,12 @@ async function buildTopScorers(tx, leagueIds, take = 10) {
  * Idempotent — a repeat call (same seasonNumber + leagueId) is a no-op,
  * guarded by SeasonArchive's unique constraint.
  */
-async function archiveCompetition(tx, { seasonNumber, league, championTeamId, championTeamName, standingsRows, topScorers }) {
+async function archiveCompetition(tx, { seasonNumber, league, championTeamId, championTeamName, standingsRows, topScorers, tier = null }) {
   try {
     return await tx.seasonArchive.create({
       data: {
         seasonNumber, leagueId: league.id, leagueName: league.name, leagueType: league.type,
+        tier, countryCode: league.countryCode || null,
         championTeamId: championTeamId || null, championTeamName: championTeamName || null,
         standings: { create: standingsRows },
         topScorers: { create: topScorers },
@@ -449,14 +490,25 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
   const now = new Date();
   const seasonNumber = league.seasonNumber || 0;
   const teamNameById = Object.fromEntries(standings.map(r => [r.team.id, r.team.name]));
+  const division = league.divisionId ? await tx.division.findUnique({ where: { id: league.divisionId } }) : null;
+  const tier = division ? division.tier : null;
+  // Lower divisions pay a share of the base prizes (League.prizePercent,
+  // snapshotted from the division when the season started).
+  const scale = prizeScale(league);
 
   for (let i = 0; i < standings.length; i++) {
     const pos = i + 1;
     const teamId = standings[i].team.id;
+    // Same places as the stored qualification (closeSeason): the first
+    // `qualifyChampionsSlots` (champion included) go to the Champions Cup,
+    // the next `qualifyInternationalSlots` to the International Cup.
+    const cl = league.qualifyChampionsSlots;
+    const ic = league.qualifyInternationalSlots;
     let teamPrize = 0;
     if (pos === 1) teamPrize = settings.leagueWinnerTeamPrize;
-    else if (pos <= 1 + league.qualifyChampionsSlots) teamPrize = settings.championsQualifyTeamPrize;
-    else if (pos <= 1 + league.qualifyChampionsSlots + league.qualifyInternationalSlots) teamPrize = settings.internationalQualifyTeamPrize;
+    else if (pos <= cl) teamPrize = settings.championsQualifyTeamPrize;
+    else if (pos <= cl + ic) teamPrize = settings.internationalQualifyTeamPrize;
+    teamPrize = Math.round(teamPrize * scale);
 
     if (teamPrize > 0) await tx.team.update({ where: { id: teamId }, data: { budget: { increment: teamPrize } } });
 
@@ -464,6 +516,7 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
     const roster = await tx.user.findMany({ where: { teamId, status: "ACTIVE", isBot: false } });
     let playerCash = leaguePlayerCash(pos, totalTeams, settings);
     if (pos === 1) playerCash += settings.leagueWinnerPlayerBonus;
+    playerCash = Math.round(playerCash * scale);
     for (const p of roster) {
       await tx.user.update({ where: { id: p.id }, data: { cash: { increment: playerCash } } });
     }
@@ -496,7 +549,7 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
   const ligaTopScorers = await buildTopScorers(tx, [league.id]);
   await archiveCompetition(tx, {
     seasonNumber, league, championTeamId, championTeamName: championTeamId ? teamNameById[championTeamId] : null,
-    standingsRows: ligaStandingsRows, topScorers: ligaTopScorers,
+    standingsRows: ligaStandingsRows, topScorers: ligaTopScorers, tier,
   });
 
   // The Cupa Internă trophy, prize money, TROPHY post, FINISHED status and
@@ -538,6 +591,7 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
       starPlayerId: starRow[0]?.authorId || null, starPlayerName,
       cupResult: cupResultByTeam[teamId] || null,
       points: row.pct, wins: row.v, draws: row.e, losses: row.inf, goalsFor: row.gm, goalsAgainst: row.gp,
+      divisionId: league.divisionId || null, tier,
     };
 
     await tx.teamSeasonRecord.upsert({
@@ -556,71 +610,67 @@ async function closeOneLeague(tx, league, internalCupId, settings) {
 }
 
 /**
- * Re-creates one closed LIGA for the next season: same teams (no
- * promotion/relegation — every team that played this season continues),
- * same settings (kickoff window, days between rounds, tur-retur, cup
- * qualification slot counts), standings reset to zero. Reassigns every
- * team's `leagueId` to the new league (so it's what players see as their
- * "current" competition) and generates its full round-robin fixture list
- * plus a fresh Cupa Internă bracket — the same shape POST /leagues/:id/start
- * produces for a brand-new league, just automatic instead of admin-triggered.
- * No-op (returns null) if fewer than 2 teams remain.
+ * Creates this season's LIGA edition of one pyramid Division: its clubs (the
+ * teams whose divisionId points at it — reassigned as their current
+ * `leagueId`), the division's rules (kickoff window, days between rounds,
+ * tur-retur, continental slots) and the full round-robin fixture list from
+ * `startDate`. The national cup is created separately, per country.
+ * `activeDivisions` (every active division) decides the effective promotion
+ * / relegation places snapshotted on the edition: none without a division
+ * above / below, never more than the clubs available (same rule as closeSeason).
  */
-async function continueLeagueToNewSeason(tx, oldLeague, teamIds, nextSeason, startDate, settings) {
-  if (teamIds.length < 2) return null;
-
-  const newLeague = await tx.league.create({
+async function createLeagueForDivision(tx, division, teamIds, season, startDate, activeDivisions = []) {
+  const n = teamIds.length;
+  const hasAbove = activeDivisions.some(d => d.countryCode === division.countryCode && d.tier === division.tier - 1);
+  const hasBelow = activeDivisions.some(d => d.countryCode === division.countryCode && d.tier === division.tier + 1);
+  const promotionSlots = hasAbove ? Math.min(division.promotionSlots, n) : 0;
+  const relegationSlots = hasBelow ? Math.min(division.relegationSlots, n - promotionSlots) : 0;
+  const league = await tx.league.create({
     data: {
-      name: oldLeague.name, type: "LIGA", season: `Sezon ${nextSeason.number}`,
-      flag: oldLeague.flag || null,
-      seasonId: nextSeason.id, seasonNumber: nextSeason.number, status: "ACTIVE", startDate,
-      matchDayStartHour: oldLeague.matchDayStartHour, matchDayEndHour: oldLeague.matchDayEndHour,
-      daysBetweenRounds: oldLeague.daysBetweenRounds, doubleRoundRobin: oldLeague.doubleRoundRobin,
-      qualifyChampionsSlots: oldLeague.qualifyChampionsSlots, qualifyInternationalSlots: oldLeague.qualifyInternationalSlots,
+      name: division.name, type: "LIGA", season: `Sezon ${season.number}`,
+      flag: division.flag || null, divisionId: division.id, countryCode: division.countryCode,
+      seasonId: season.id, seasonNumber: season.number, status: "ACTIVE", startDate,
+      matchDayStartHour: division.matchDayStartHour, matchDayEndHour: division.matchDayEndHour,
+      daysBetweenRounds: division.daysBetweenRounds, doubleRoundRobin: division.doubleRoundRobin,
+      qualifyChampionsSlots: division.qualifyChampionsSlots, qualifyInternationalSlots: division.qualifyInternationalSlots,
+      tier: division.tier, promotionSlots, relegationSlots, prizePercent: division.prizePercent,
       teams: { connect: teamIds.map(id => ({ id })) },
     },
   });
 
-  const rounds = generateRoundRobin(teamIds, { doubleRound: newLeague.doubleRoundRobin });
-  const hours = { startHour: newLeague.matchDayStartHour, endHour: newLeague.matchDayEndHour };
-  const cupHours = { startHour: settings.cupMatchDayStartHour, endHour: settings.cupMatchDayEndHour };
+  const rounds = generateRoundRobin(teamIds, { doubleRound: league.doubleRoundRobin });
+  const hours = { startHour: league.matchDayStartHour, endHour: league.matchDayEndHour };
   const matchesToCreate = [];
   rounds.forEach((roundPairs, roundIndex) => {
-    const day = addDays(startDate, roundIndex * newLeague.daysBetweenRounds);
+    const day = addDays(startDate, roundIndex * league.daysBetweenRounds);
     const kickoffs = generateKickoffTimes(day, roundPairs.length, hours);
     roundPairs.forEach((pair, i) => {
-      matchesToCreate.push({ leagueId: newLeague.id, round: roundIndex + 1, homeTeamId: pair.home, awayTeamId: pair.away, scheduledAt: kickoffs[i], status: "SCHEDULED" });
+      matchesToCreate.push({ leagueId: league.id, round: roundIndex + 1, homeTeamId: pair.home, awayTeamId: pair.away, scheduledAt: kickoffs[i], status: "SCHEDULED" });
     });
   });
   if (matchesToCreate.length) await tx.match.createMany({ data: matchesToCreate });
-
-  // Cupa Națională: first knockout round lands on the day of league round
-  // `nationalCupStartRound`, then one round per day after that.
-  const cupStartDay = addDays(startDate, (settings.nationalCupStartRound - 1) * newLeague.daysBetweenRounds);
-  const internalCup = await buildKnockoutLeague(tx, {
-    name: `Cupa Națională — ${newLeague.name}`, type: "CUPA_INTERNA",
-    flag: newLeague.flag || null,
-    seasonId: nextSeason.id, seasonNumber: nextSeason.number, parentLeagueId: newLeague.id,
-    teamIds, startDate: cupStartDay, hours: cupHours, daysBetweenRounds: 1,
-  });
-
-  return { league: newLeague, internalCup };
+  return league;
 }
 
 /**
- * Closes the CURRENT global season: every active LIGA (and its Cupa
- * Internă) must already be fully played (checked via globalSeasonReadiness
- * — the caller must verify this first). For every LIGA: awards its
- * trophies + prize money + season archives, then immediately re-creates it
- * for the next season (same teams, fresh fixtures + Cupa Internă — see
- * continueLeagueToNewSeason). Pools the qualifying teams (computed from
- * the just-closed standings) across *all* leagues and builds ONE
- * season-wide Cupa Campionilor and ONE Cupa Internațională from those
- * pools, tagged with the *new* season so players only ever see the
- * current season's competitions.
+ * STEP 1 of the season rollover — closes the CURRENT season. Every active
+ * LIGA (and its national cup) must already be fully played (readiness). For
+ * every LIGA: trophies, prize money, archives, season records. Then, from the
+ * final standings:
+ *   - continental qualification (each league's qualify*Slots, counted from
+ *     1st place) is stored on TeamSeasonRecord.qualification;
+ *   - pyramid movement: the top `promotionSlots` of a division go up to the
+ *     active division one tier above (same country), the bottom
+ *     `relegationSlots` go down to the one below — Team.divisionId moves,
+ *     TeamSeasonRecord.movement records it.
+ * The season becomes OFF_SEASON: no new season, no fixtures yet. The admin
+ * may now reshape the pyramid, then calls startNewSeason().
  */
-async function closeGlobalSeason() {
+async function closeSeason() {
   const readiness = await globalSeasonReadiness();
+  if (readiness.offSeason) {
+    throw Object.assign(new Error(`Sezonul ${readiness.season.number} este deja încheiat. Pornește sezonul nou din Piramidă.`), { status: 409 });
+  }
   if (!readiness.ready) {
     const blocking = readiness.leagues.filter(l => !l.ready).map(l => l.name).join(", ");
     throw Object.assign(new Error(`Nu toate campionatele sezonului au fost încheiate: ${blocking || "niciun campionat activ"}.`), { status: 409 });
@@ -630,55 +680,61 @@ async function closeGlobalSeason() {
   const season = readiness.season;
   const ligas = await prisma.league.findMany({ where: { seasonId: season.id, type: "LIGA", status: "ACTIVE" } });
 
-  // Safety net: every Cupa Internă should already have been decided when its
+  // Safety net: every national cup should already have been decided when its
   // final was played, but award any that predates that hook before we close.
   for (const league of ligas) {
-    const internalCup = await prisma.league.findFirst({ where: { parentLeagueId: league.id, type: "CUPA_INTERNA" } });
-    if (internalCup && internalCup.status !== "FINISHED") await awardCupTrophyAtFinal(internalCup);
+    const cup = await nationalCupForLeague(prisma, league);
+    if (cup && cup.status !== "FINISHED") await awardCupTrophyAtFinal(cup);
   }
 
-  const championsPool = [];
-  const internationalPool = [];
-  const cupsCreated = {};
-  const leaguesContinued = [];
-  const nationalSupercups = [];
+  const summary = {
+    closedSeason: season.number, leaguesClosed: ligas.length,
+    promoted: [], relegated: [], championsQualified: 0, internationalQualified: 0,
+  };
 
   await prisma.$transaction(async (tx) => {
-    const pendingNationalSupercups = [];
-    const nextSeason = await tx.season.create({ data: { number: season.number + 1, status: "ACTIVE" } });
-
-    const startDate = new Date();
-    startDate.setHours(0, 0, 0, 0);
-    startDate.setDate(startDate.getDate() + 1);
-    const hours = { startHour: settings.cupMatchDayStartHour, endHour: settings.cupMatchDayEndHour };
-    // Continental knockouts run one round per day from the day of league
-    // round `continentalCupStartRound`. The two supercups are placed after
-    // every other cup exists (see below).
-    const continentalStartDay = addDays(startDate, settings.continentalCupStartRound - 1);
-
+    const closed = [];
     for (const league of ligas) {
-      const internalCup = await tx.league.findFirst({ where: { parentLeagueId: league.id, type: "CUPA_INTERNA" } });
-      const { standings, championTeamId, cupChampionId } = await closeOneLeague(tx, league, internalCup?.id || null, settings);
-      championsPool.push(...standings.slice(0, league.qualifyChampionsSlots).map(r => r.team.id));
-      internationalPool.push(...standings.slice(league.qualifyChampionsSlots, league.qualifyChampionsSlots + league.qualifyInternationalSlots).map(r => r.team.id));
-
-      // Top-3 player influence leaderboard prizes for this league.
+      const cup = await nationalCupForLeague(tx, league);
+      const { standings } = await closeOneLeague(tx, league, cup?.id || null, settings);
+      // Top-3 player influence leaderboard prizes + Golden Boot for this league.
       await awardLeagueInfluencePrizes(tx, league);
-      // Golden Boot (Gheata de Aur) for this league's top scorer.
       await awardLeagueTopScorerTrophy(tx, league);
+      closed.push({ league, teamIds: standings.map(r => r.team.id) });
+    }
 
-      const continued = await continueLeagueToNewSeason(tx, league, standings.map(r => r.team.id), nextSeason, startDate, settings);
-      if (continued) leaguesContinued.push({ id: continued.league.id, name: continued.league.name });
+    const divisions = await tx.division.findMany({ where: { active: true } });
+    const divisionById = Object.fromEntries(divisions.map(d => [d.id, d]));
+    const divisionAt = (countryCode, tier) => divisions.find(d => d.countryCode === countryCode && d.tier === tier) || null;
 
-      // Supercupa Națională for the new season: this league's just-crowned
-      // champion vs its Cupa Națională winner. If they're the same club (or
-      // there was no cup winner), the league runner-up steps in.
-      if (continued && championTeamId) {
-        let opponent = cupChampionId && cupChampionId !== championTeamId ? cupChampionId : (standings[1]?.team.id || null);
-        if (opponent && opponent !== championTeamId) {
-          // Scheduled below, once every other cup of the new season exists.
-          pendingNationalSupercups.push({ league: continued.league, teamIds: [championTeamId, opponent] });
-        }
+    for (const { league, teamIds } of closed) {
+      const n = teamIds.length;
+      const cl = league.qualifyChampionsSlots;
+      const ic = league.qualifyInternationalSlots;
+      const champions = new Set(teamIds.slice(0, cl));
+      const international = new Set(teamIds.slice(cl, cl + ic));
+
+      const division = league.divisionId ? divisionById[league.divisionId] || null : null;
+      const above = division ? divisionAt(division.countryCode, division.tier - 1) : null;
+      const below = division ? divisionAt(division.countryCode, division.tier + 1) : null;
+      const up = above ? Math.min(division.promotionSlots, n) : 0;
+      const down = below ? Math.min(division.relegationSlots, n - up) : 0;
+      const promoted = new Set(teamIds.slice(0, up));
+      const relegated = new Set(down ? teamIds.slice(n - down) : []);
+
+      for (const teamId of teamIds) {
+        const movement = promoted.has(teamId) ? "PROMOTED" : relegated.has(teamId) ? "RELEGATED" : "STAYED";
+        const qualification = champions.has(teamId) ? "CHAMPIONS" : international.has(teamId) ? "INTERNATIONAL" : null;
+        await tx.teamSeasonRecord.update({
+          where: { seasonNumber_teamId: { seasonNumber: league.seasonNumber || 0, teamId } },
+          data: { movement, qualification },
+        });
+        const nextDivisionId = movement === "PROMOTED" ? above.id : movement === "RELEGATED" ? below.id : league.divisionId;
+        await tx.team.update({ where: { id: teamId }, data: { divisionId: nextDivisionId || null } });
+        if (movement === "PROMOTED") summary.promoted.push({ teamId, from: division.name, to: above.name });
+        if (movement === "RELEGATED") summary.relegated.push({ teamId, from: division.name, to: below.name });
+        if (qualification === "CHAMPIONS") summary.championsQualified++;
+        if (qualification === "INTERNATIONAL") summary.internationalQualified++;
       }
     }
 
@@ -686,80 +742,190 @@ async function closeGlobalSeason() {
     await awardGlobalTeamInfluencePrizes(tx, season);
     await require("./authorityService").awardSeasonAuthorityBonus(tx);
 
-    if (championsPool.length >= 2) {
-      const championsCup = await buildKnockoutLeague(tx, {
-        name: `Cupa Campionilor — Sezonul ${nextSeason.number}`, type: "CUPA_CAMPIONILOR", flag: "INT",
-        seasonId: nextSeason.id, seasonNumber: nextSeason.number, teamIds: championsPool,
-        startDate: continentalStartDay, hours, daysBetweenRounds: 1,
-      });
-      if (championsCup) cupsCreated.championsCup = { id: championsCup.id, name: championsCup.name };
-    }
-    if (internationalPool.length >= 2) {
-      const internationalCup = await buildKnockoutLeague(tx, {
-        name: `Cupa Internațională — Sezonul ${nextSeason.number}`, type: "CUPA_INTERNATIONALA", flag: "INT",
-        seasonId: nextSeason.id, seasonNumber: nextSeason.number, teamIds: internationalPool,
-        startDate: continentalStartDay, hours, daysBetweenRounds: 1,
-      });
-      if (internationalCup) cupsCreated.internationalCup = { id: internationalCup.id, name: internationalCup.name };
-    }
-
-    // Supercupa Internațională: the closing season's Cupa Campionilor winner
-    // vs its Cupa Internațională winner (both decided at their finals). Skipped
-    // when either cup didn't run this season (e.g. Season 1) or one club won both.
-    const closingContinental = await tx.league.findMany({
-      where: { seasonId: season.id, type: { in: ["CUPA_CAMPIONILOR", "CUPA_INTERNATIONALA"] } },
-      select: { type: true, winnerTeamId: true },
-    });
-    const clWinner = closingContinental.find(l => l.type === "CUPA_CAMPIONILOR")?.winnerTeamId || null;
-    const icWinner = closingContinental.find(l => l.type === "CUPA_INTERNATIONALA")?.winnerTeamId || null;
-    const hasIntlSupercup = !!(clWinner && icWinner && clWinner !== icWinner);
-
-    // Supercup days: the National one on day D, the International one on
-    // D + 1, and neither day may share the calendar with another cup
-    // (Cupa Națională, Cupa Campionilor, Cupa Internațională) — only league
-    // rounds may run alongside. D starts at `supercupDay` and moves later
-    // until both days are free of other cup matches.
-    const busyCupDays = await cupMatchDayIndexes(tx, nextSeason.id, startDate);
-    let supercupDayIndex = Math.max(0, settings.supercupDay - 1);
-    while (busyCupDays.has(supercupDayIndex) || (hasIntlSupercup && busyCupDays.has(supercupDayIndex + 1))) supercupDayIndex++;
-    const nationalSupercupDay = addDays(startDate, supercupDayIndex);
-    const internationalSupercupDay = addDays(startDate, supercupDayIndex + 1);
-
-    for (const p of pendingNationalSupercups) {
-      const supercup = await buildKnockoutLeague(tx, {
-        name: `Supercupa Națională — ${p.league.name}`, type: "SUPERCUPA_NATIONALA",
-        flag: p.league.flag || null,
-        seasonId: nextSeason.id, seasonNumber: nextSeason.number, parentLeagueId: p.league.id,
-        teamIds: p.teamIds, startDate: nationalSupercupDay, hours, daysBetweenRounds: 1,
-      });
-      if (supercup) nationalSupercups.push({ id: supercup.id, name: supercup.name });
-    }
-
-    if (hasIntlSupercup) {
-      const intlSupercup = await buildKnockoutLeague(tx, {
-        name: `Supercupa Internațională — Sezonul ${nextSeason.number}`, type: "SUPERCUPA_INTERNATIONALA", flag: "INT",
-        seasonId: nextSeason.id, seasonNumber: nextSeason.number, teamIds: [clWinner, icWinner],
-        startDate: internationalSupercupDay, hours, daysBetweenRounds: 1,
-      });
-      if (intlSupercup) cupsCreated.internationalSupercup = { id: intlSupercup.id, name: intlSupercup.name };
-    }
-
-    await tx.season.update({ where: { id: season.id }, data: { status: "FINISHED", closedAt: new Date() } });
+    await tx.season.update({ where: { id: season.id }, data: { status: "OFF_SEASON", closedAt: new Date() } });
   // One long interactive transaction doing hundreds of sequential round-trips;
   // against a remote DB (Render -> Neon) 30s was not enough and Prisma then
   // reports "Transaction not found" on the next query. Give it real headroom.
   }, { maxWait: 15000, timeout: 180000 });
 
-  return {
-    closedSeason: season.number,
-    nextSeason: season.number + 1,
-    leaguesClosed: ligas.length,
-    leaguesContinued,
-    championsCup: cupsCreated.championsCup || null,
-    internationalCup: cupsCreated.internationalCup || null,
-    nationalSupercups,
-    internationalSupercup: cupsCreated.internationalSupercup || null,
+  const names = await prisma.team.findMany({
+    where: { id: { in: [...summary.promoted, ...summary.relegated].map(m => m.teamId) } },
+    select: { id: true, name: true },
+  });
+  const nameById = Object.fromEntries(names.map(t => [t.id, t.name]));
+  for (const m of [...summary.promoted, ...summary.relegated]) m.teamName = nameById[m.teamId] || "—";
+  return summary;
+}
+
+/**
+ * STEP 2 of the season rollover — starts the next season from the pyramid as
+ * the admin left it in the off-season. Only from OFF_SEASON, and only when
+ * the pyramid is valid (pyramidService.validatePyramid). Creates:
+ *   - one LIGA per active Division, with the clubs whose divisionId points at
+ *     it (clubs outside every active division sit the season out);
+ *   - one Cupa Națională per country, with every club of every division of
+ *     that country, all entering in the first round;
+ *   - Cupa Campionilor / Cupa Internațională from the qualifications stored
+ *     at close, and the national / international supercups.
+ * A pre-season (OFF_SEASON season that never had leagues — a fresh install)
+ * is activated in place; otherwise season N+1 is created and N is FINISHED.
+ * `startDate` defaults to tomorrow 00:00.
+ */
+async function startNewSeason({ startDate: startOverride = null } = {}) {
+  const season = await prisma.season.findFirst({ where: { status: { in: CURRENT_SEASON_STATUSES } }, orderBy: { number: "desc" } });
+  if (!season || season.status !== "OFF_SEASON") {
+    throw Object.assign(new Error("Sezonul nou se poate porni doar în intersezon, după încheierea sezonului curent."), { status: 409 });
+  }
+  const { errors } = await require("./pyramidService").validatePyramid();
+  if (errors.length) throw Object.assign(new Error(`Piramida nu este validă: ${errors.join(" ")}`), { status: 409 });
+
+  const settings = await getGameSettings();
+  const preSeason = (await prisma.league.count({ where: { seasonId: season.id } })) === 0;
+  const divisions = await prisma.division.findMany({
+    where: { active: true },
+    include: { teams: { select: { id: true }, orderBy: { name: "asc" } } },
+    orderBy: [{ countryCode: "asc" }, { tier: "asc" }],
+  });
+
+  const result = {
+    closedSeason: preSeason ? null : season.number,
+    nextSeason: preSeason ? season.number : season.number + 1,
+    leaguesContinued: [], nationalCups: [], nationalSupercups: [],
+    championsCup: null, internationalCup: null, internationalSupercup: null,
   };
+
+  await prisma.$transaction(async (tx) => {
+    const target = preSeason
+      ? await tx.season.update({ where: { id: season.id }, data: { status: "ACTIVE", startedAt: new Date() } })
+      : await tx.season.create({ data: { number: season.number + 1, status: "ACTIVE" } });
+
+    const startDate = startOverride ? new Date(startOverride) : new Date();
+    startDate.setHours(0, 0, 0, 0);
+    if (!startOverride) startDate.setDate(startDate.getDate() + 1);
+    const hours = { startHour: settings.cupMatchDayStartHour, endHour: settings.cupMatchDayEndHour };
+
+    // Clubs outside every active division sit this season out.
+    await tx.team.updateMany({
+      where: { OR: [{ divisionId: null }, { divisionId: { notIn: divisions.map(d => d.id) } }] },
+      data: { leagueId: null },
+    });
+
+    // One LIGA per active division, grouped by country (tier order).
+    const byCountry = new Map();
+    for (const division of divisions) {
+      const teamIds = division.teams.map(t => t.id);
+      const league = await createLeagueForDivision(tx, division, teamIds, target, startDate, divisions);
+      result.leaguesContinued.push({ id: league.id, name: league.name });
+      if (!byCountry.has(division.countryCode)) byCountry.set(division.countryCode, []);
+      byCountry.get(division.countryCode).push({ division, league, teamIds });
+    }
+
+    // Cupa Națională — one per country, every club of every division. Its
+    // first round lands on the day of the top league's round
+    // `nationalCupStartRound`, then one round per day.
+    const topLeagueByCountry = new Map();
+    for (const [countryCode, entries] of byCountry) {
+      const top = entries[0];
+      topLeagueByCountry.set(countryCode, top);
+      const cupStartDay = addDays(startDate, (settings.nationalCupStartRound - 1) * top.league.daysBetweenRounds);
+      const cup = await buildKnockoutLeague(tx, {
+        name: `Cupa Națională — ${require("./pyramidService").countryDisplayName(top.division) || top.league.name}`, type: "CUPA_INTERNA",
+        flag: top.league.flag || null, countryCode,
+        seasonId: target.id, seasonNumber: target.number, parentLeagueId: top.league.id,
+        teamIds: entries.flatMap(e => e.teamIds), startDate: cupStartDay, hours, daysBetweenRounds: 1,
+      });
+      if (cup) result.nationalCups.push({ id: cup.id, name: cup.name });
+    }
+
+    if (!preSeason) {
+      // Continental cups from the qualifications stored at close.
+      const continentalStartDay = addDays(startDate, settings.continentalCupStartRound - 1);
+      const qualified = await tx.teamSeasonRecord.findMany({
+        where: { seasonNumber: season.number, qualification: { not: null } },
+        orderBy: [{ finalPosition: "asc" }, { leagueName: "asc" }],
+        select: { teamId: true, qualification: true },
+      });
+      const championsPool = qualified.filter(q => q.qualification === "CHAMPIONS").map(q => q.teamId);
+      const internationalPool = qualified.filter(q => q.qualification === "INTERNATIONAL").map(q => q.teamId);
+      if (championsPool.length >= 2) {
+        const cup = await buildKnockoutLeague(tx, {
+          name: `Cupa Campionilor — Sezonul ${target.number}`, type: "CUPA_CAMPIONILOR", flag: "INT",
+          seasonId: target.id, seasonNumber: target.number, teamIds: championsPool,
+          startDate: continentalStartDay, hours, daysBetweenRounds: 1,
+        });
+        if (cup) result.championsCup = { id: cup.id, name: cup.name };
+      }
+      if (internationalPool.length >= 2) {
+        const cup = await buildKnockoutLeague(tx, {
+          name: `Cupa Internațională — Sezonul ${target.number}`, type: "CUPA_INTERNATIONALA", flag: "INT",
+          seasonId: target.id, seasonNumber: target.number, teamIds: internationalPool,
+          startDate: continentalStartDay, hours, daysBetweenRounds: 1,
+        });
+        if (cup) result.internationalCup = { id: cup.id, name: cup.name };
+      }
+
+      // Supercupa Națională per country: last season's top-flight champion vs
+      // its Cupa Națională winner (league runner-up when they're the same
+      // club or there was no cup winner). Countries new to the pyramid skip it.
+      const pendingNationalSupercups = [];
+      for (const [countryCode, top] of topLeagueByCountry) {
+        const archive = await tx.seasonArchive.findFirst({
+          where: { seasonNumber: season.number, leagueType: "LIGA", countryCode },
+          orderBy: { tier: "asc" },
+          include: { standings: { orderBy: { position: "asc" }, take: 2 } },
+        });
+        const championTeamId = archive?.championTeamId || null;
+        if (!championTeamId) continue;
+        const cup = await tx.league.findFirst({ where: { seasonId: season.id, type: "CUPA_INTERNA", countryCode }, select: { winnerTeamId: true } });
+        const cupWinner = cup?.winnerTeamId || null;
+        const opponent = cupWinner && cupWinner !== championTeamId ? cupWinner : (archive.standings[1]?.teamId || null);
+        if (opponent && opponent !== championTeamId) pendingNationalSupercups.push({ league: top.league, division: top.division, countryCode, teamIds: [championTeamId, opponent] });
+      }
+
+      // Supercupa Internațională: last season's Cupa Campionilor winner vs its
+      // Cupa Internațională winner (skipped if either didn't run or one club won both).
+      const closingContinental = await tx.league.findMany({
+        where: { seasonId: season.id, type: { in: ["CUPA_CAMPIONILOR", "CUPA_INTERNATIONALA"] } },
+        select: { type: true, winnerTeamId: true },
+      });
+      const clWinner = closingContinental.find(l => l.type === "CUPA_CAMPIONILOR")?.winnerTeamId || null;
+      const icWinner = closingContinental.find(l => l.type === "CUPA_INTERNATIONALA")?.winnerTeamId || null;
+      const hasIntlSupercup = !!(clWinner && icWinner && clWinner !== icWinner);
+
+      // Supercup days: the National one on day D, the International one on
+      // D + 1, and neither day may share the calendar with another cup — only
+      // league rounds may run alongside. D starts at `supercupDay` and moves
+      // later until both days are free of other cup matches.
+      const busyCupDays = await cupMatchDayIndexes(tx, target.id, startDate);
+      let supercupDayIndex = Math.max(0, settings.supercupDay - 1);
+      while (busyCupDays.has(supercupDayIndex) || (hasIntlSupercup && busyCupDays.has(supercupDayIndex + 1))) supercupDayIndex++;
+      const nationalSupercupDay = addDays(startDate, supercupDayIndex);
+      const internationalSupercupDay = addDays(startDate, supercupDayIndex + 1);
+
+      for (const p of pendingNationalSupercups) {
+        const supercup = await buildKnockoutLeague(tx, {
+          name: `Supercupa Națională — ${require("./pyramidService").countryDisplayName(p.division) || p.league.name}`, type: "SUPERCUPA_NATIONALA",
+          flag: p.league.flag || null, countryCode: p.countryCode,
+          seasonId: target.id, seasonNumber: target.number, parentLeagueId: p.league.id,
+          teamIds: p.teamIds, startDate: nationalSupercupDay, hours, daysBetweenRounds: 1,
+        });
+        if (supercup) result.nationalSupercups.push({ id: supercup.id, name: supercup.name });
+      }
+
+      if (hasIntlSupercup) {
+        const supercup = await buildKnockoutLeague(tx, {
+          name: `Supercupa Internațională — Sezonul ${target.number}`, type: "SUPERCUPA_INTERNATIONALA", flag: "INT",
+          seasonId: target.id, seasonNumber: target.number, teamIds: [clWinner, icWinner],
+          startDate: internationalSupercupDay, hours, daysBetweenRounds: 1,
+        });
+        if (supercup) result.internationalSupercup = { id: supercup.id, name: supercup.name };
+      }
+
+      await tx.season.update({ where: { id: season.id }, data: { status: "FINISHED" } });
+    }
+  }, { maxWait: 15000, timeout: 180000 });
+
+  return result;
 }
 
 /** Knockout competitions that are decided when their final is played (not at season close). */
@@ -907,8 +1073,10 @@ async function awardLeagueInfluencePrizes(tx, league) {
 
   for (const row of board) {
     if (!row.user) continue;
-    const prize = PLAYER_INFLUENCE_PRIZES.find(p => p.rank === row.rank);
-    if (!prize) continue;
+    const base = PLAYER_INFLUENCE_PRIZES.find(p => p.rank === row.rank);
+    if (!base) continue;
+    const scale = prizeScale(league);
+    const prize = { cash: Math.round(base.cash * scale), tokens: Math.round(base.tokens * scale) };
 
     await tx.seasonInfluenceReward.upsert({
       where: { userId_seasonNumber_leagueId: { userId: row.user.id, seasonNumber, leagueId: league.id } },
@@ -978,8 +1146,9 @@ async function awardGlobalTeamInfluencePrizes(tx, season) {
 }
 
 module.exports = {
-  computeStandings, computeCupResults, getOrCreateCurrentSeason, globalSeasonReadiness, closeGlobalSeason,
-  leaguePlayerCash, listSeasons, getSeasonArchive, awardCupTrophyAtFinal, CUP_TYPES, buildKnockoutLeague,
+  computeStandings, computeCupResults, getOrCreateCurrentSeason, findCurrentSeason, CURRENT_SEASON_STATUSES,
+  globalSeasonReadiness, closeSeason, startNewSeason, nationalCupForLeague,
+  leaguePlayerCash, prizeScale, listSeasons, getSeasonArchive, awardCupTrophyAtFinal, CUP_TYPES, buildKnockoutLeague,
   leaguePlayerInfluenceBoard, seasonTeamInfluenceBoard, seasonTeamInfluenceRank,
   leagueSeasonTopScorers, awardLeagueTopScorerTrophy,
   PLAYER_INFLUENCE_PRIZES, TEAM_INFLUENCE_PRIZES,

@@ -1,5 +1,5 @@
 // "A new season has started" announcement, emailed to every real player when
-// seasonService.closeGlobalSeason() rolls the game over to the next season.
+// seasonService.startNewSeason() starts the next season (Admin → Piramidă).
 // Bilingual (RO + EN) since the app has no per-user language preference.
 
 const prisma = require("../config/db");
@@ -13,22 +13,25 @@ function buildSeasonEmail(user, result) {
   const n = result.nextSeason;
   const comps = [
     ...result.leaguesContinued.map(l => l.name),
+    ...(result.nationalCups || []).map(l => l.name),
     ...result.nationalSupercups.map(l => l.name),
     result.championsCup?.name,
     result.internationalCup?.name,
     result.internationalSupercup?.name,
   ].filter(Boolean);
 
+  const closedRo = result.closedSeason ? `Sezonul ${result.closedSeason} s-a încheiat, iar ` : "";
+  const closedEn = result.closedSeason ? `Season ${result.closedSeason} is over and ` : "";
   const subject = `${APP_NAME} — Sezonul ${n} a început! / Season ${n} has started!`;
   const text =
     `Salut, ${user.firstName}!\n\n` +
-    `Sezonul ${result.closedSeason} s-a încheiat, iar Sezonul ${n} a început. ` +
+    `${closedRo}Sezonul ${n} a început. ` +
     `Clasamentele au fost resetate și programul noului sezon este gata — pregătește coregrafiile și susține-ți echipa!\n` +
     (comps.length ? `\nCompetiții noi:\n${comps.map(c => ` • ${c}`).join("\n")}\n` : "") +
     `\nIntră în joc: ${APP_URL}\n\n` +
     `---\n\n` +
     `Hi ${user.firstName}!\n\n` +
-    `Season ${result.closedSeason} is over and Season ${n} has started. ` +
+    `${closedEn}Season ${n} has started. ` +
     `Standings are reset and the new fixtures are ready — get your choreographies ready and back your team!\n` +
     `\nPlay now: ${APP_URL}\n`;
 
@@ -41,12 +44,12 @@ function buildSeasonEmail(user, result) {
     `<div style="font-family:Arial,sans-serif;max-width:560px;color:#13212B">` +
     `<h2 style="margin:0 0 12px">⚽ Sezonul ${n} a început!</h2>` +
     `<p>Salut, <b>${name}</b>!</p>` +
-    `<p>Sezonul ${result.closedSeason} s-a încheiat, iar <b>Sezonul ${n}</b> a început. Clasamentele au fost resetate și programul noului sezon este gata — pregătește coregrafiile și susține-ți echipa!</p>` +
+    `<p>${closedRo}<b>Sezonul ${n}</b> a început. Clasamentele au fost resetate și programul noului sezon este gata — pregătește coregrafiile și susține-ți echipa!</p>` +
     (list ? `<p><b>Competiții noi:</b></p>${list}` : "") +
     button +
     `<hr style="border:none;border-top:1px solid #ddd;margin:24px 0">` +
     `<h3 style="margin:0 0 8px">Season ${n} has started!</h3>` +
-    `<p>Hi <b>${name}</b>! Season ${result.closedSeason} is over and <b>Season ${n}</b> has started. Standings are reset and the new fixtures are ready.</p>` +
+    `<p>Hi <b>${name}</b>! ${closedEn}<b>Season ${n}</b> has started. Standings are reset and the new fixtures are ready.</p>` +
     `</div>`;
 
   return { to: user.email, subject, text, html };

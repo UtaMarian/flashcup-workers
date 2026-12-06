@@ -45,7 +45,7 @@ async function getBoard(req, res, next) {
         select: {
           id: true,
           leagueId: true,
-          league: { select: { id: true, name: true, type: true, flag: true, parentLeagueId: true } },
+          league: { select: { id: true, name: true, type: true, flag: true, parentLeagueId: true, countryCode: true } },
         },
         orderBy: [{ leagueId: "asc" }, { scheduledAt: "asc" }],
       }),

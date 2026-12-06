@@ -36,7 +36,7 @@ async function getRecords(req, res, next) {
 async function getTeamInfluenceBoard(req, res, next) {
   try {
     const payload = await getOrSet("records:team-influence", BOARD_CACHE_TTL_MS, async () => {
-      const season = await prisma.season.findFirst({ where: { status: "ACTIVE" }, orderBy: { number: "desc" } });
+      const season = await prisma.season.findFirst({ where: { status: { in: ["ACTIVE", "OFF_SEASON"] } }, orderBy: { number: "desc" } });
       if (!season) return { season: null, teams: [], prizes: seasonService.TEAM_INFLUENCE_PRIZES };
 
       const teams = await seasonService.seasonTeamInfluenceBoard(season.id, 20);

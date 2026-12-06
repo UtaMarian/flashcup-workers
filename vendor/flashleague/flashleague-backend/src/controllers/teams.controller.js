@@ -1,5 +1,6 @@
 const prisma = require("../config/db");
 const seasonService = require("../services/seasonService");
+const pyramidService = require("../services/pyramidService");
 
 // A 6-digit hex colour (#rrggbb). Used to validate kit colours.
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
@@ -61,7 +62,7 @@ async function listTeams(req, res, next) {
 //   goals     — goals they scored for this club.
 // Returns { [userId]: { influence, mvps, goals } }.
 async function seasonStatsByPlayer(team) {
-  const season = await prisma.season.findFirst({ where: { status: "ACTIVE" }, orderBy: { number: "desc" }, select: { id: true } });
+  const season = await prisma.season.findFirst({ where: { status: { in: ["ACTIVE", "OFF_SEASON"] } }, orderBy: { number: "desc" }, select: { id: true } });
   if (!season) return {};
   const leagueIds = (await prisma.league.findMany({ where: { seasonId: season.id }, select: { id: true } })).map((l) => l.id);
   if (!leagueIds.length) return {};
@@ -122,18 +123,25 @@ async function getTeam(req, res, next) {
   }
 }
 
-// POST /api/teams   { name, city, colorHex, colorHex2, logoUrl, leagueId }   (admin only)
+// POST /api/teams   { name, city, colorHex, colorHex2, logoUrl, divisionId? }   (admin only)
+// A club never joins a running league directly: it is placed in a pyramid
+// Division (off-season only) and plays from the next season on. Without a
+// divisionId it is created outside the pyramid.
 async function createTeam(req, res, next) {
   try {
-    const { name, city, colorHex, colorHex2, logoUrl, leagueId } = req.body;
+    const { name, city, colorHex, colorHex2, logoUrl, leagueId, divisionId } = req.body;
     if (!name) return res.status(400).json({ error: "Numele echipei este obligatoriu." });
+    if (leagueId) {
+      return res.status(409).json({ error: "Echipele nu se mai adaugă direct într-o ligă. Plasează echipa într-o divizie din Piramidă (în intersezon)." });
+    }
 
     const logo = normalizeLogo(logoUrl);
     if (logo.error) return res.status(400).json({ error: logo.error });
 
-    if (leagueId) {
-      const league = await prisma.league.findUnique({ where: { id: leagueId } });
-      if (!league) return res.status(404).json({ error: "Liga specificată nu există." });
+    if (divisionId) {
+      await pyramidService.assertEditable();
+      const division = await prisma.division.findUnique({ where: { id: divisionId }, select: { id: true } });
+      if (!division) return res.status(404).json({ error: "Divizia specificată nu există." });
     }
 
     const team = await prisma.team.create({
@@ -142,7 +150,8 @@ async function createTeam(req, res, next) {
         colorHex: colorHex || "#1F6F4A",
         colorHex2: HEX_COLOR.test(colorHex2 || "") ? colorHex2 : null,
         logoUrl: logo.skip ? null : logo.value,
-        leagueId: leagueId || null,
+        leagueId: null,
+        divisionId: divisionId || null,
       },
     });
     res.status(201).json({ team });
@@ -151,19 +160,11 @@ async function createTeam(req, res, next) {
   }
 }
 
-// PATCH /api/teams/:id/league   { leagueId }   (admin only) — assign/reassign a team to a league
-async function assignLeague(req, res, next) {
-  try {
-    const { leagueId } = req.body;
-    if (leagueId) {
-      const league = await prisma.league.findUnique({ where: { id: leagueId } });
-      if (!league) return res.status(404).json({ error: "Liga specificată nu există." });
-    }
-    const team = await prisma.team.update({ where: { id: req.params.id }, data: { leagueId: leagueId || null } });
-    res.json({ team });
-  } catch (err) {
-    next(err);
-  }
+// PATCH /api/teams/:id/league   (admin only) — retired: moving a club between
+// running leagues would break their fixtures. Clubs change division in the
+// off-season, from Admin → Piramidă (PATCH /api/pyramid/teams/:id).
+async function assignLeague(req, res) {
+  res.status(409).json({ error: "Echipele se mută între divizii doar din Piramidă, în intersezon." });
 }
 
 // PATCH /api/teams/:id   { name?, city?, colorHex?, colorHex2?, logoUrl? }   (admin only)
@@ -274,8 +275,11 @@ async function getTeamProfile(req, res, next) {
       ? { id: managerPlayer.id, firstName: managerPlayer.firstName, lastName: managerPlayer.lastName }
       : null;
 
-    const activeSeason = await prisma.season.findFirst({ where: { status: "ACTIVE" }, orderBy: { number: "desc" } });
-    const lastSeasonNumber = activeSeason && activeSeason.number > 1 ? activeSeason.number - 1 : null;
+    const activeSeason = await prisma.season.findFirst({ where: { status: { in: ["ACTIVE", "OFF_SEASON"] } }, orderBy: { number: "desc" } });
+    // In the off-season the season that just closed is the "last" one.
+    const lastSeasonNumber = !activeSeason ? null
+      : activeSeason.status === "OFF_SEASON" ? activeSeason.number
+      : activeSeason.number > 1 ? activeSeason.number - 1 : null;
     const lastSeasonTrophies = lastSeasonNumber
       ? await prisma.trophy.findMany({
           where: { teamId: team.id, competitionType: { not: "MVP_LIGA" }, seasonNumber: lastSeasonNumber },
@@ -312,7 +316,7 @@ const { getAuthority } = require("../services/authorityService");
 async function getTeamMatches(req, res, next) {
   try {
     const teamId = req.params.id;
-    const season = await prisma.season.findFirst({ where: { status: "ACTIVE" }, select: { id: true } });
+    const season = await prisma.season.findFirst({ where: { status: { in: ["ACTIVE", "OFF_SEASON"] } }, select: { id: true } });
     const statuses = String(req.query.status || "").split(",").map(s => s.trim()).filter(Boolean);
     const matches = await prisma.match.findMany({
       where: {

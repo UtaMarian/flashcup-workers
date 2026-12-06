@@ -13,29 +13,34 @@ const ALWAYS_VISIBLE_TYPES = new Set([
   "SUPERCUPA_INTERNATIONALA",
 ]);
 
-// National competitions tied to a championship through parentLeagueId.
+// National competitions: they belong to a country (countryCode — the league
+// pyramid: one cup for every division of the country). Older ones without a
+// countryCode are tied to their championship through parentLeagueId.
 const NATIONAL_CUP_TYPES = new Set(["CUPA_INTERNA", "SUPERCUPA_NATIONALA"]);
 
-/** { teamLeagueId } — the championship of the user's team, null without a team. */
+/** { teamLeagueId, teamCountryCode } — the championship (and its country) of the user's team. */
 async function bettingContext(user) {
-  if (!user.teamId) return { teamLeagueId: null };
-  const team = await prisma.team.findUnique({ where: { id: user.teamId }, select: { leagueId: true } });
-  return { teamLeagueId: team?.leagueId || null };
+  if (!user.teamId) return { teamLeagueId: null, teamCountryCode: null };
+  const team = await prisma.team.findUnique({ where: { id: user.teamId }, select: { leagueId: true, league: { select: { countryCode: true } } } });
+  return { teamLeagueId: team?.leagueId || null, teamCountryCode: team?.league?.countryCode || null };
 }
 
-/** `league` needs id, type and parentLeagueId. */
-function isLeagueVisible(league, { teamLeagueId }) {
+/** `league` needs id, type, parentLeagueId and countryCode. */
+function isLeagueVisible(league, { teamLeagueId, teamCountryCode }) {
   if (ALWAYS_VISIBLE_TYPES.has(league.type)) return true;
   if (!teamLeagueId) return false;
   if (league.type === "LIGA") return league.id === teamLeagueId;
-  if (NATIONAL_CUP_TYPES.has(league.type)) return league.parentLeagueId === teamLeagueId;
+  if (NATIONAL_CUP_TYPES.has(league.type)) {
+    if (league.countryCode && teamCountryCode) return league.countryCode === teamCountryCode;
+    return league.parentLeagueId === teamLeagueId;
+  }
   return false;
 }
 
 /** May this user place a new bet on a match of `leagueId`? */
 async function canBetOnLeague(user, leagueId) {
   const [league, ctx] = await Promise.all([
-    prisma.league.findUnique({ where: { id: leagueId }, select: { id: true, type: true, parentLeagueId: true } }),
+    prisma.league.findUnique({ where: { id: leagueId }, select: { id: true, type: true, parentLeagueId: true, countryCode: true } }),
     bettingContext(user),
   ]);
   return !!league && isLeagueVisible(league, ctx);
