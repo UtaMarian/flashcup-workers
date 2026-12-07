@@ -174,11 +174,16 @@ async function leaguePlayerInfluenceBoard(leagueId, limit = 50, client = prisma)
 }
 
 /**
- * League top-scorers board: goals + assists scored by players who are
- * CURRENTLY on a club in the given LIGA, counted across EVERY competition
- * tagged to that LIGA's season (championship, national cup, supercups,
- * continental cups). Ranked by goals, then assists. Feeds both the public
- * "Marcatori" tab and the season-close Golden Boot (Gheata de Aur) trophy.
+ * League top-scorers board: goals + assists a player produced WHILE PLAYING
+ * FOR a club of the given LIGA, counted across EVERY competition tagged to
+ * that LIGA's season (championship, national cup, supercups, continental
+ * cups). Attribution is by the club the goal was scored for
+ * (MatchEvent.teamId), not the player's current club — a player who
+ * transfers mid-season leaves his goals on the old league's board and only
+ * his new goals count for the new league. Ranked by goals, then assists.
+ * `team` per row = the club he scored the most goals for in this league.
+ * Feeds both the public "Marcatori" tab and the season-close Golden Boot
+ * (Gheata de Aur) trophy (whose teamId is therefore the winning club).
  * Returns { league, scorers } — league is null for a non-LIGA / unseasoned id.
  */
 async function leagueSeasonTopScorers(leagueId, limit = 40, client = prisma) {
@@ -193,25 +198,34 @@ async function leagueSeasonTopScorers(leagueId, limit = 40, client = prisma) {
   const teamIds = league.teams.map(t => t.id);
   if (teamIds.length === 0) return { league, scorers: [] };
 
-  // Real players only — bots never rank on the board nor win the Golden Boot.
-  const roster = await client.user.findMany({ where: { teamId: { in: teamIds }, isBot: false }, select: { id: true } });
-  const rosterIds = roster.map(u => u.id);
-  if (rosterIds.length === 0) return { league, scorers: [] };
-
+  // Goals scored FOR one of this league's clubs this season. Real players
+  // only — bots never rank on the board nor win the Golden Boot.
+  const eventWhere = { type: "GOAL", teamId: { in: teamIds }, match: { leagueId: { in: seasonLeagueIds } } };
   const goalRows = await client.matchEvent.groupBy({
-    by: ["scorerId"],
-    where: { type: "GOAL", scorerId: { in: rosterIds }, match: { leagueId: { in: seasonLeagueIds } } },
-    _count: { scorerId: true },
+    by: ["scorerId", "teamId"],
+    where: { ...eventWhere, scorerId: { not: null }, scorer: { isBot: false } },
+    _count: { _all: true },
   });
   const assistRows = await client.matchEvent.groupBy({
     by: ["assistId"],
-    where: { type: "GOAL", assistId: { in: rosterIds }, match: { leagueId: { in: seasonLeagueIds } } },
-    _count: { assistId: true },
+    where: { ...eventWhere, assistId: { not: null }, assistBy: { isBot: false } },
+    _count: { _all: true },
   });
-  const assistsByUser = Object.fromEntries(assistRows.map(a => [a.assistId, a._count.assistId]));
+  const assistsByUser = Object.fromEntries(assistRows.map(a => [a.assistId, a._count._all]));
 
-  const ranked = goalRows
-    .map(g => ({ userId: g.scorerId, goals: g._count.scorerId, assists: assistsByUser[g.scorerId] || 0 }))
+  // Fold per-(player, club) rows into one row per player, keeping the club
+  // he scored the most for here as the displayed team.
+  const byUser = new Map();
+  for (const g of goalRows) {
+    const n = g._count._all;
+    const cur = byUser.get(g.scorerId) || { userId: g.scorerId, goals: 0, teamId: null, teamGoals: -1 };
+    cur.goals += n;
+    if (n > cur.teamGoals) { cur.teamGoals = n; cur.teamId = g.teamId; }
+    byUser.set(g.scorerId, cur);
+  }
+
+  const ranked = [...byUser.values()]
+    .map(r => ({ ...r, assists: assistsByUser[r.userId] || 0 }))
     .filter(r => r.goals > 0)
     .sort((a, b) => b.goals - a.goals || b.assists - a.assists)
     .slice(0, limit);
@@ -219,11 +233,11 @@ async function leagueSeasonTopScorers(leagueId, limit = 40, client = prisma) {
 
   const users = await client.user.findMany({
     where: { id: { in: ranked.map(r => r.userId) } },
-    select: { id: true, firstName: true, lastName: true, nationality: true, level: true, teamId: true, isBot: true },
+    select: { id: true, firstName: true, lastName: true, nationality: true, level: true },
   });
   const userById = Object.fromEntries(users.map(u => [u.id, u]));
   const teams = await client.team.findMany({
-    where: { id: { in: [...new Set(users.map(u => u.teamId).filter(Boolean))] } },
+    where: { id: { in: [...new Set(ranked.map(r => r.teamId).filter(Boolean))] } },
     select: { id: true, name: true, colorHex: true, logoUrl: true },
   });
   const teamById = Object.fromEntries(teams.map(t => [t.id, t]));
@@ -233,7 +247,7 @@ async function leagueSeasonTopScorers(leagueId, limit = 40, client = prisma) {
     return {
       rank: i + 1,
       user: u ? { id: u.id, firstName: u.firstName, lastName: u.lastName, nationality: u.nationality, level: u.level } : null,
-      team: u && u.teamId ? teamById[u.teamId] || null : null,
+      team: teamById[r.teamId] || null,
       goals: r.goals,
       assists: r.assists,
     };

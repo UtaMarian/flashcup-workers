@@ -5,8 +5,11 @@ const { authenticate } = require("../middleware/auth");
 const { contentLimiters } = require("../middleware/rateLimit");
 const { requireRole } = require("../middleware/role");
 
+const { getTodayShowcase } = require("../controllers/showcase.controller");
+
 const router = express.Router();
 
+router.get("/today", getTodayShowcase); // public — login page showcase (before /:id)
 router.get("/:id", getMatch);
 router.post("/:id/simulate", authenticate, requireRole("ADMIN"), simulateNow);
 router.post("/:id/choreography", authenticate, addChoreography);

@@ -467,9 +467,13 @@ async function getPlayerProfile(req, res, next) {
     });
 
     let seasonStats = { goals: 0, assists: 0 };
-    if (user.team && user.team.league && user.team.league.status === "ACTIVE") {
-      const cup = await require("../services/seasonService").nationalCupForLeague(prisma, user.team.league);
-      const leagueIds = [user.team.league.id, ...(cup ? [cup.id] : [])];
+    // Whole current season, every competition and every club the player
+    // turned out for — a mid-season transfer must not wipe the goals he
+    // scored before it. Same scope as the card's apps/rating (playerCard).
+    const currentSeason = await require("../services/seasonService").findCurrentSeason(prisma);
+    if (currentSeason) {
+      const seasonLeagues = await prisma.league.findMany({ where: { seasonId: currentSeason.id }, select: { id: true } });
+      const leagueIds = seasonLeagues.map(l => l.id);
       const [goals, assists] = await Promise.all([
         prisma.matchEvent.count({ where: { type: "GOAL", scorerId: user.id, match: { leagueId: { in: leagueIds } } } }),
         prisma.matchEvent.count({ where: { type: "GOAL", assistId: user.id, match: { leagueId: { in: leagueIds } } } }),
