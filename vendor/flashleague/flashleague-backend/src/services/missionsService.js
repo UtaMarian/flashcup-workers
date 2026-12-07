@@ -50,11 +50,18 @@ async function bumpMissions(userId, event, amount = 1) {
     for (const mission of MISSIONS) {
       if (mission.event !== event) continue;
       const period = currentPeriod(mission.period).key;
-      await prisma.missionProgress.upsert({
+      const row = await prisma.missionProgress.upsert({
         where: { userId_key_period: { userId, key: mission.key, period } },
         update: { progress: { increment: amount } },
         create: { userId, key: mission.key, period, progress: amount },
       });
+      // Just completed: Season Pass points (once per mission and period).
+      if (row.progress >= mission.target && row.progress - amount < mission.target) {
+        // Lazy require — seasonPassService depends on this module.
+        await require("./seasonPassService").awardPoints(
+          userId, mission.period === "daily" ? "MISSION_DAILY" : "MISSION_WEEKLY", `${mission.key}:${period}`,
+        );
+      }
     }
   } catch (err) {
     console.error(`Misiuni: nu s-a putut înregistra ${event} pentru ${userId}:`, err.message);

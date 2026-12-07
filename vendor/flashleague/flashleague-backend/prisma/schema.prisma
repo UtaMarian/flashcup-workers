@@ -224,6 +224,8 @@ model User {
   pushSubscriptions PushSubscription[]
   // In-app notification inbox (navbar bell) — see model Notification.
   notifications     Notification[]
+  // Season Pass progress, one row per pass this player earned points in.
+  seasonPassProgress SeasonPassProgress[]
 
   // Game-wide announcements this (admin) user posted — see model Announcement.
   announcementsAuthored Announcement[] @relation("AnnouncementAuthor")
@@ -360,6 +362,8 @@ model Season {
   closedAt  DateTime?
 
   leagues League[]
+  // This season's Season Pass (created when the season starts).
+  seasonPass SeasonPass?
 }
 
 // One level of a country's league pyramid ("Liga 2 România" = RO, tier 2).
@@ -1057,6 +1061,12 @@ model GameSettings {
   betStakeBase          Int @default(0)
   betStakePerLevel      Int @default(10)
 
+  // Season Pass reward track the NEXT pass is created from (admin-editable,
+  // services/seasonPassService.js). JSON [{ level, cash, tokens, energy, xp }];
+  // null = the built-in defaults. A pass copies it when it is launched, so
+  // edits never touch a pass already running.
+  seasonPassLevelsJson String?
+
   updatedAt DateTime @updatedAt
 }
 
@@ -1610,4 +1620,81 @@ model Notification {
 
   @@index([userId, createdAt])
   @@index([userId, readAt])
+}
+
+// ---------------------------------------------------------------------------
+// SEASON PASS — a free reward track that lasts one season
+// (services/seasonPassService.js). Players earn Pass Points (PP) from daily
+// login, missions, matches, goals, MVP, predictions and level-ups; every
+// PP_PER_LEVEL points unlocks a level whose reward is collected by
+// hand. Reaching the last level gives a permanent distinction (completedAt).
+// ---------------------------------------------------------------------------
+
+// One pass per season. levelsJson is the reward track frozen at launch
+// (copied from GameSettings.seasonPassLevelsJson).
+model SeasonPass {
+  id           String    @id @default(cuid())
+  seasonId     String    @unique
+  season       Season    @relation(fields: [seasonId], references: [id])
+  seasonNumber Int       @unique
+  status       String    @default("ACTIVE") // ACTIVE | CLOSED
+  levelsJson   String
+  startedAt    DateTime  @default(now())
+  closedAt     DateTime?
+
+  progress SeasonPassProgress[]
+}
+
+// One player's progress in one pass. dayKey/dayPoints track the PP earned
+// today (game-clock day, like the daily missions).
+model SeasonPassProgress {
+  id          String     @id @default(cuid())
+  passId      String
+  pass        SeasonPass @relation(fields: [passId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  points      Int        @default(0)
+  dayKey      String?
+  dayPoints   Int        @default(0)
+  // Set when the player reaches the last level: the trophy-cabinet distinction.
+  completedAt DateTime?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  claims SeasonPassClaim[]
+
+  @@unique([passId, userId])
+  @@index([userId])
+}
+
+// A collected level reward. The unique makes a double-tap pay once.
+model SeasonPassClaim {
+  id         String             @id @default(cuid())
+  progressId String
+  progress   SeasonPassProgress @relation(fields: [progressId], references: [id], onDelete: Cascade)
+  level      Int
+  cash       Int                @default(0)
+  tokens     Int                @default(0)
+  energy     Int                @default(0)
+  xp         Int                @default(0)
+  claimedAt  DateTime           @default(now())
+
+  @@unique([progressId, level])
+}
+
+// Every PP grant (also those cut to 0 at the end of the track). The unique on
+// (pass, user, source, refKey) makes each grant idempotent: the same match,
+// mission or login day can never pay twice.
+model SeasonPassPointLog {
+  id        String   @id @default(cuid())
+  passId    String
+  userId    String
+  source    String // LOGIN | MISSION_DAILY | MISSION_WEEKLY | MATCH | WIN | GOAL | ASSIST | MVP | PREDICTION | LEVEL_UP
+  refKey    String
+  points    Int
+  dayKey    String
+  createdAt DateTime @default(now())
+
+  @@unique([passId, userId, source, refKey])
+  @@index([userId, createdAt])
 }

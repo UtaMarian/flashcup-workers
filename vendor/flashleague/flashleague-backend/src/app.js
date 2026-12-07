@@ -28,6 +28,7 @@ const missionsRoutes = require("./routes/missions.routes");
 const pushRoutes = require("./routes/push.routes");
 const notificationsRoutes = require("./routes/notifications.routes");
 const shareRoutes = require("./routes/share.routes");
+const seasonPassRoutes = require("./routes/seasonPass.routes");
 const { handleStripeWebhook } = require("./controllers/stripeWebhook.controller");
 
 const { notFoundHandler, errorHandler } = require("./middleware/errorHandler");
@@ -105,6 +106,7 @@ app.use("/api/missions", missionsRoutes);
 app.use("/api/push", pushRoutes);
 app.use("/api/notifications", notificationsRoutes);
 app.use("/api/share", shareRoutes);
+app.use("/api/season-pass", seasonPassRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

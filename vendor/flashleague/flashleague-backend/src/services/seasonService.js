@@ -743,6 +743,8 @@ async function closeSeason() {
     await require("./authorityService").awardSeasonAuthorityBonus(tx);
 
     await tx.season.update({ where: { id: season.id }, data: { status: "OFF_SEASON", closedAt: new Date() } });
+    // The season's pass ends with it; unclaimed levels move to the dashboard rewards.
+    await tx.seasonPass.updateMany({ where: { status: "ACTIVE" }, data: { status: "CLOSED", closedAt: new Date() } });
   // One long interactive transaction doing hundreds of sequential round-trips;
   // against a remote DB (Render -> Neon) 30s was not enough and Prisma then
   // reports "Transaction not found" on the next query. Give it real headroom.
@@ -924,6 +926,17 @@ async function startNewSeason({ startDate: startOverride = null } = {}) {
       await tx.season.update({ where: { id: season.id }, data: { status: "FINISHED" } });
     }
   }, { maxWait: 15000, timeout: 180000 });
+
+  // The new season's Season Pass, from the admin's reward template. A failure
+  // here must not undo the season start: the admin can launch it by hand.
+  try {
+    const started = await prisma.season.findFirst({ where: { status: "ACTIVE" }, orderBy: { number: "desc" } });
+    const pass = await require("./seasonPassService").launchPassForSeason(started);
+    result.seasonPass = { id: pass.id, seasonNumber: pass.seasonNumber };
+  } catch (err) {
+    console.error("Season Pass: nu s-a putut lansa pass-ul sezonului nou:", err.message);
+    result.seasonPass = null;
+  }
 
   return result;
 }

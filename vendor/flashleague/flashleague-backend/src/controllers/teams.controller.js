@@ -298,6 +298,9 @@ async function getTeamProfile(req, res, next) {
     res.json({
       team: teamRest, totalLevel, squad, lineup, trophies, seasonRecords,
       manager, lastSeasonTrophies, lastSeasonNumber, influenceRank,
+      // The running season (or, in the off-season, the one that just closed):
+      // the dashboard banner shows the trophies won in it.
+      currentSeasonNumber: activeSeason?.number ?? null,
     });
   } catch (err) {
     next(err);

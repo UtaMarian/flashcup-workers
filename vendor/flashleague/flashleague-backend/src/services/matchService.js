@@ -9,6 +9,7 @@ const { createMatchRewards, enqueueLevelUps } = require("./rewardService");
 const { multiplierFor, getActiveEvent } = require("./eventsService");
 const { applyMatchResult: applyAuthorityResult } = require("./authorityService");
 const { computeMatchRatings } = require("./playerCardService");
+const seasonPass = require("./seasonPassService");
 
 const GOAL_XP = 120;
 const ASSIST_XP = 70;
@@ -65,7 +66,10 @@ async function runKickoff(match) {
     homeRoles: homeMatchSquad.roles,
     awayRoles: awayMatchSquad.roles,
     // Only what the payout step needs (ids + bot flag), so a live snapshot stays small.
-    participants: [...activeHome, ...activeAway].map(p => ({ id: p.id, isBot: p.isBot })),
+    participants: [
+      ...activeHome.map(p => ({ id: p.id, isBot: p.isBot, teamId: match.homeTeamId })),
+      ...activeAway.map(p => ({ id: p.id, isBot: p.isBot, teamId: match.awayTeamId })),
+    ],
   };
 }
 
@@ -116,6 +120,9 @@ async function persistFinalResult(match, kick, fromStatus) {
   const goalEvents = result.events.filter(e => e.type === "GOAL");
   const scorerIds = new Set(goalEvents.map(e => e.scorerId).filter(Boolean));
   const assistIds = new Set(goalEvents.map(e => e.assistId).filter(Boolean));
+
+  // Player levels crossed in this match — Season Pass points after commit.
+  const levelUps = [];
 
   const finalized = await prisma.$transaction(async (tx) => {
     const flipped = await tx.match.updateMany({
@@ -184,6 +191,7 @@ async function persistFinalResult(match, kick, fromStatus) {
       if (derived.level !== row.level) {
         await tx.user.update({ where: { id: p.id }, data: { level: derived.level } });
         await enqueueLevelUps(tx, p.id, row.level, derived.level);
+        if (derived.level > row.level) levelUps.push({ userId: p.id, from: row.level, to: derived.level });
       }
     }
 
@@ -207,6 +215,21 @@ async function persistFinalResult(match, kick, fromStatus) {
   for (const p of participants) {
     if (!p.isBot) await bumpMissions(p.id, "MATCH");
   }
+
+  // Season Pass: appearance, win, goals, assists, MVP and level-ups.
+  // Live snapshots taken before participants carried teamId fall back to the roster.
+  const homeIds = new Set((match.homeTeam?.players || []).map(p => p.id));
+  const count = (ids) => ids.reduce((m, id) => m.set(id, (m.get(id) || 0) + 1), new Map());
+  const mvp = await prisma.matchReward.findFirst({ where: { matchId: match.id, isMvp: true }, select: { userId: true } });
+  await seasonPass.awardMatchPoints({
+    matchId: match.id,
+    winnerTeamId,
+    participants: participants.map(p => ({ ...p, teamId: p.teamId || (homeIds.has(p.id) ? match.homeTeamId : match.awayTeamId) })),
+    scorerCounts: count(goalEvents.map(e => e.scorerId).filter(Boolean)),
+    assistCounts: count(goalEvents.map(e => e.assistId).filter(Boolean)),
+    mvpId: mvp?.userId || null,
+  });
+  for (const l of levelUps) await seasonPass.awardLevelUps(l.userId, l.from, l.to);
 
   await settlePredictionsForMatch({
     id: match.id,

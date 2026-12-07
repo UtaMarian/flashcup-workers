@@ -26,7 +26,7 @@ const TEAM_SUMMARY = { select: { id: true, name: true, colorHex: true, logoUrl: 
 async function listMyRewards(req, res, next) {
   try {
     const userId = req.user.id;
-    const [matchRewards, levelUpRewards, seasonRewards] = await Promise.all([
+    const [matchRewards, levelUpRewards, seasonRewards, seasonPassRewards] = await Promise.all([
       prisma.matchReward.findMany({
         where: { userId, collectedAt: null },
         include: {
@@ -52,8 +52,10 @@ async function listMyRewards(req, res, next) {
         where: { userId, collectedAt: null },
         orderBy: [{ seasonNumber: "desc" }, { rank: "asc" }],
       }),
+      // Levels left uncollected in a Season Pass that has ended.
+      require("../services/seasonPassService").listUnclaimedClosed(userId),
     ]);
-    res.json({ matchRewards, levelUpRewards, seasonRewards });
+    res.json({ matchRewards, levelUpRewards, seasonRewards, seasonPassRewards });
   } catch (err) {
     next(err);
   }

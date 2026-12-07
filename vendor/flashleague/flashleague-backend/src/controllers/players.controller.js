@@ -3,6 +3,7 @@ const playerCard = require("../services/playerCardService");
 const { hashPassword, comparePassword } = require("../utils/password");
 const { levelFromTotalXp } = require("../utils/xp");
 const { enqueueLevelUps } = require("../services/rewardService");
+const { awardLevelUps } = require("../services/seasonPassService");
 const { multiplierFor } = require("../services/eventsService");
 const transferService = require("../services/transferService");
 const { getStripeClient } = require("../config/stripe");
@@ -247,6 +248,7 @@ async function train(req, res, next) {
     // the attribute past its cap — previously both wrote the same absolute
     // values read before the request, granting XP twice for one energy cost.
     let derived;
+    let levelBefore = null; // set when this session crossed a player level
     const updated = await prisma.$transaction(async (tx) => {
       const r = await tx.user.updateMany({
         where: { id: user.id, energy: { gte: ENERGY_COST_PER_SESSION }, [field]: { lt: ATTRIBUTE_CAP } },
@@ -263,6 +265,7 @@ async function train(req, res, next) {
       derived = levelFromTotalXp(u.xp);
       if (derived.level !== u.level) {
         const prevLevel = u.level;
+        levelBefore = prevLevel;
         u = await tx.user.update({ where: { id: user.id }, data: { level: derived.level } });
         await enqueueLevelUps(tx, user.id, prevLevel, derived.level);
       }
@@ -276,6 +279,7 @@ async function train(req, res, next) {
     trackFeature("TRAIN");
     await bumpMissions(user.id, "TRAIN");
     if (quality === "perfect") await bumpMissions(user.id, "PERFECT");
+    if (levelBefore != null && derived.level > levelBefore) await awardLevelUps(user.id, levelBefore, derived.level);
 
     res.json({ user: publicUser(updated), progression: derived, xpGain });
   } catch (err) {
@@ -473,12 +477,14 @@ async function getPlayerProfile(req, res, next) {
       seasonStats = { goals, assists };
     }
 
-    const [achievements, card, seasonHistory] = await Promise.all([
+    const [achievements, card, seasonHistory, seasonPasses] = await Promise.all([
       syncAchievements(user), playerCard.getCard(user.id),
       require("../services/playerSeasonHistory").playerSeasonHistory(user.id),
+      // Completed Season Passes — distinctions in the trophy cabinet.
+      require("../services/seasonPassService").completedPasses(user.id),
     ]);
 
-    res.json({ user: toPublicProfile(user), trophies, teamHistory, transfers, seasonStats, achievements, card, seasonHistory });
+    res.json({ user: toPublicProfile(user), trophies, teamHistory, transfers, seasonStats, achievements, card, seasonHistory, seasonPasses });
   } catch (err) {
     next(err);
   }

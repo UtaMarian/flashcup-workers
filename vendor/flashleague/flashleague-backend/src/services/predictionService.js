@@ -96,8 +96,11 @@ async function settlePredictionsForMatch({ id: matchId, leagueId, leagueType, sc
     })
   );
 
+  const seasonPass = require("./seasonPassService");
   for (const p of predictions) {
-    if (p.choice === actual) await bumpMissions(p.userId, "PRED_WIN");
+    if (p.choice !== actual) continue;
+    await bumpMissions(p.userId, "PRED_WIN");
+    await seasonPass.awardPoints(p.userId, "PREDICTION", p.id);
   }
 
   const day = truncateToDay(scheduledAt);
