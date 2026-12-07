@@ -2,6 +2,7 @@ const express = require("express");
 const { getSettings, patchSettings, getStats, testEmail, systemStatus, getFixtures } = require("../controllers/admin.controller");
 const bots = require("../controllers/bots.controller");
 const seasonPass = require("../controllers/seasonPass.controller");
+const adminReferrals = require("../controllers/adminReferrals.controller");
 const { authenticate } = require("../middleware/auth");
 const { requireRole } = require("../middleware/role");
 
@@ -26,5 +27,9 @@ router.get("/season-pass", authenticate, requireRole("ADMIN"), seasonPass.adminG
 router.put("/season-pass/template", authenticate, requireRole("ADMIN"), seasonPass.adminSaveTemplate);
 router.delete("/season-pass/template", authenticate, requireRole("ADMIN"), seasonPass.adminResetTemplate);
 router.post("/season-pass/launch", authenticate, requireRole("ADMIN"), seasonPass.adminLaunch);
+
+// Invites (Admin → Invitații): sign-ups through invites, referrers, weekly nudge.
+router.get("/referrals", authenticate, requireRole("ADMIN"), adminReferrals.getReferralStats);
+router.post("/referrals/remind", authenticate, requireRole("ADMIN"), adminReferrals.sendReminderNow);
 
 module.exports = router;

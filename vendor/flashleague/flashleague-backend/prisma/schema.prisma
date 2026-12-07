@@ -229,6 +229,9 @@ model User {
 
   // Game-wide announcements this (admin) user posted — see model Announcement.
   announcementsAuthored Announcement[] @relation("AnnouncementAuthor")
+  // General polls this admin created, and this player's votes (model GlobalPoll).
+  globalPollsAuthored GlobalPoll[]     @relation("GlobalPollAuthor")
+  globalPollVotes     GlobalPollVote[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -803,6 +806,55 @@ model Announcement {
   updatedAt DateTime @updatedAt
 
   @@index([active, createdAt])
+}
+
+// General poll: created in Admin → Sondaje, shown on every player's dashboard
+// feed regardless of team. One vote per player (GlobalPollVote @@unique), no
+// changing it; players see the results once they voted or the poll closed.
+// See controllers/polls.controller.js.
+model GlobalPoll {
+  id          String    @id @default(cuid())
+  authorId    String?
+  author      User?     @relation("GlobalPollAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  question    String
+  description String?
+  active      Boolean   @default(true) // hidden from players when false
+  closesAt    DateTime? // voting ends; null = open until closed by hand
+
+  options GlobalPollOption[]
+  votes   GlobalPollVote[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([active, createdAt])
+}
+
+model GlobalPollOption {
+  id       String     @id @default(cuid())
+  pollId   String
+  poll     GlobalPoll @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  text     String
+  position Int        @default(0)
+
+  votes GlobalPollVote[]
+
+  @@index([pollId])
+}
+
+model GlobalPollVote {
+  id       String           @id @default(cuid())
+  pollId   String
+  poll     GlobalPoll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  optionId String
+  option   GlobalPollOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  userId   String
+  user     User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([pollId, userId])
+  @@index([optionId])
 }
 
 // Pending post-match payout for a player who contributed crowd influence to

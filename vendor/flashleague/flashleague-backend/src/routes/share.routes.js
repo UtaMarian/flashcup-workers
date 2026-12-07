@@ -1,4 +1,5 @@
-// Social sharing for a match, a club or a player.
+// Social sharing: a match, a club, a player, a trophy, a season, a Season Pass,
+// a winning prediction or an invite.
 //
 //   GET /api/share/:type/:id.png   the 1200×630 card (Open Graph image)
 //   GET /api/share/:type/:id       the link people paste on social networks:
@@ -6,12 +7,16 @@
 //                                  X, Telegram…) get a tiny HTML page with the
 //                                  Open Graph tags; people are redirected (302)
 //                                  to the page in the game.
-// :type is match | team | player. `?ref=CODE` (the sharer's invite code) is
+// :type is match | team | player | invite | trophy | season | pass | prediction
+// (invite: :id is the referral code). `?ref=CODE` (the sharer's invite code) is
 // carried over to the game URL, so a sign-up through a share is credited.
+// `?lang=xx` is the sharer's language: the card and its texts speak it
+// (link-preview crawlers have no language of their own). Default: ro.
 const express = require("express");
 const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const logger = require("../config/logger");
 const { buildCard, renderPng, SHARE_TYPES, CARD_WIDTH, CARD_HEIGHT } = require("../services/shareCardService");
+const { normalizeLang, cardLocale, DEFAULT_LANG } = require("../i18n/shareCards");
 
 const router = express.Router();
 
@@ -40,7 +45,8 @@ function validType(req, res, next) {
 
 router.get("/:type/:id.png", validType, async (req, res, next) => {
   try {
-    const card = await buildCard(req.params.type, req.params.id);
+    const lang = normalizeLang(req.query.lang);
+    const card = await buildCard(req.params.type, req.params.id, lang);
     if (!card) return res.status(404).json({ error: "Nu există." });
     const etag = `"${card.hash}"`;
     res.set({
@@ -51,7 +57,7 @@ router.get("/:type/:id.png", validType, async (req, res, next) => {
       "Cross-Origin-Resource-Policy": "cross-origin",
     });
     if (req.get("if-none-match") === etag) return res.status(304).end();
-    res.send(renderPng(card.svg, card.hash));
+    res.send(renderPng(card.svg, card.hash, card.lang));
   } catch (err) {
     logger.error({ err, type: req.params.type, id: req.params.id }, "[share] randare eșuată");
     next(err);
@@ -60,9 +66,12 @@ router.get("/:type/:id.png", validType, async (req, res, next) => {
 
 router.get("/:type/:id", validType, async (req, res, next) => {
   try {
-    const ref = REF_RE.test(String(req.query.ref || "")) ? String(req.query.ref) : null;
+    // An invite link's id *is* the inviter's code.
+    const rawRef = req.params.type === "invite" ? req.params.id : req.query.ref;
+    const ref = REF_RE.test(String(rawRef || "")) ? String(rawRef) : null;
     const isBot = PREVIEW_BOT_RE.test(req.get("user-agent") || "");
-    const card = await buildCard(req.params.type, req.params.id);
+    const lang = normalizeLang(req.query.lang);
+    const card = await buildCard(req.params.type, req.params.id, lang);
 
     if (!isBot) {
       const target = new URL(card ? card.meta.path : "/", appUrl());
@@ -70,20 +79,28 @@ router.get("/:type/:id", validType, async (req, res, next) => {
       res.set("Cache-Control", "no-store");
       return res.redirect(302, target.toString());
     }
-    if (!card) return res.status(404).type("html").send("<!doctype html><title>Flash Cup</title><p>Pagina nu există.</p>");
+    if (!card) return res.status(404).type("html").send(`<!doctype html><html lang="${lang}"><title>Flash Cup</title><p>${escAttr(cardLocale(lang).t("notFound"))}</p></html>`);
 
     const origin = apiOrigin(req);
     const shareUrl = `${origin}/api/share/${req.params.type}/${encodeURIComponent(req.params.id)}`;
     // ?v= changes whenever the card does (score, stats…), so networks that cache
     // images per URL pick up the new one.
-    const image = `${shareUrl}.png?v=${card.hash}`;
+    const langQs = lang === DEFAULT_LANG ? "" : `&lang=${lang}`;
+    const image = `${shareUrl}.png?v=${card.hash}${langQs}`;
+    // og:url is the link networks open (and cache by): it keeps the language and
+    // the sharer's code, or a click from Facebook would lose the invite credit.
+    const pageParams = new URLSearchParams();
+    if (ref && req.params.type !== "invite") pageParams.set("ref", ref);
+    if (lang !== DEFAULT_LANG) pageParams.set("lang", lang);
+    const qs = pageParams.toString();
+    const pageUrl = qs ? `${shareUrl}?${qs}` : shareUrl;
     const gameUrl = `${appUrl()}${card.meta.path}`;
     const fbAppId = process.env.FACEBOOK_APP_ID;
     const { title, description } = card.meta;
 
     res.set("Cache-Control", "public, max-age=300");
     res.type("html").send(`<!doctype html>
-<html lang="ro">
+<html lang="${card.lang}">
 <head>
 <meta charset="utf-8">
 <title>${escAttr(title)}</title>
@@ -91,8 +108,8 @@ router.get("/:type/:id", validType, async (req, res, next) => {
 <link rel="canonical" href="${escAttr(gameUrl)}">
 <meta property="og:site_name" content="Flash Cup">
 <meta property="og:type" content="website">
-<meta property="og:locale" content="ro_RO">
-<meta property="og:url" content="${escAttr(shareUrl)}">
+<meta property="og:locale" content="${card.ogLocale}">
+<meta property="og:url" content="${escAttr(pageUrl)}">
 <meta property="og:title" content="${escAttr(title)}">
 <meta property="og:description" content="${escAttr(description)}">
 <meta property="og:image" content="${escAttr(image)}">
@@ -109,7 +126,7 @@ ${fbAppId ? `<meta property="fb:app_id" content="${escAttr(fbAppId)}">\n` : ""}<
 <body>
 <h1>${escAttr(title)}</h1>
 <p>${escAttr(description)}</p>
-<p><a href="${escAttr(gameUrl)}">Deschide în Flash Cup</a></p>
+<p><a href="${escAttr(gameUrl)}">${escAttr(card.t("openInGame"))}</a></p>
 </body>
 </html>`);
   } catch (err) {

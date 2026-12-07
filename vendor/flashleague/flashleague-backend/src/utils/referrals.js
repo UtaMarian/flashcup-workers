@@ -28,6 +28,11 @@ async function resolveReferrerId(ref) {
   if (!key) return null;
   const byCode = await prisma.user.findUnique({ where: { referralCode: key }, select: { id: true } });
   if (byCode) return byCode.id;
+  // Codes are upper-case; a code typed by hand at sign-up may not be.
+  if (key !== key.toUpperCase()) {
+    const byUpper = await prisma.user.findUnique({ where: { referralCode: key.toUpperCase() }, select: { id: true } });
+    if (byUpper) return byUpper.id;
+  }
   const byId = await prisma.user.findUnique({ where: { id: key }, select: { id: true } });
   return byId ? byId.id : null;
 }
